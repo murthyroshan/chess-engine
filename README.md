@@ -47,7 +47,7 @@ No external packages are needed for the core engine or server.
 
 ```bash
 # Clone the repo
-git clone <your-repo-url>
+git clone https://github.com/murthyroshan/chess-engine.git
 cd yourfish
 
 # Run the web server (opens browser automatically)

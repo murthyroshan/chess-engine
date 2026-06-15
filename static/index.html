@@ -40,10 +40,7 @@
 
       --radius:      10px;
 
-      /* Square sizing strategy:
-         Prefer width-based sizing (generous).  
-         Only shrink if the full board+chrome won't fit vertically.
-         Chrome = header(56) + 2×bars(46px each) + labels(20) + gaps(32) + vpad(24) = 224px  */
+      /* Square sizing strategy */
       --hdr:     56px;
       --bar:     46px;
       --chrome:  calc(var(--hdr) + 2*var(--bar) + 20px + 32px + 24px); /* ~224px */
@@ -133,7 +130,7 @@
       justify-content: center;
       align-items: center;
       gap: 24px;
-      padding: 12px 24px;        /* reduced vertical padding */
+      padding: 12px 24px;
       overflow: hidden;
       height: 100%;
     }
@@ -149,7 +146,7 @@
       flex-shrink: 0;
     }
 
-    /* Player bars — compact so they take as little vertical space as possible */
+    /* Player bars */
     .player-bar {
       width: calc(var(--board-size) + 24px);
       display: flex;
@@ -231,7 +228,7 @@
       padding-top: 4px;
     }
 
-    /* ---- CHANGED: Eval Bar CSS ---- */
+    /* ---- Eval Bar CSS ---- */
     .eval-bar-wrapper {
       width: 18px;
       border-radius: 4px;
@@ -278,13 +275,13 @@
     .black-label { top: 4px; color: #fff; }
     .white-label { bottom: 4px; color: #000; }
 
-    /* ---- CHANGED: Toggle Switch CSS ---- */
+    /* ---- Toggle Switch CSS ---- */
     .toggle-row {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin: 12px 0;
-      padding: 8px 0;
+      margin: 8px 0;
+      padding: 6px 0;
       border-top: 1px solid var(--border);
     }
     .toggle-label {
@@ -321,12 +318,22 @@
     input:checked + .slider { background-color: var(--green); }
     input:checked + .slider:before { transform: translateX(16px); }
 
-    /* ---- CHANGED: Graph Modal CSS ---- */
+    /* ---- Graph Modal CSS ---- */
+    #gameover {
+      position: fixed; inset: 0; z-index: 100;
+      background: rgba(0,0,0,0.82);
+      backdrop-filter: blur(6px);
+      display: flex; align-items: center; justify-content: center;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.35s;
+    }
+    #gameover.show { opacity: 1; pointer-events: all; }
     .graph-card {
       background: #fff;
       color: #000;
       border-radius: 16px;
-      padding: 32px;
+      padding: 24px;
       text-align: center;
       max-width: 680px;
       width: 90%;
@@ -335,9 +342,8 @@
       transition: transform 0.35s cubic-bezier(0.34,1.56,0.64,1);
     }
     #gameover.show .graph-card { transform: scale(1) translateY(0); }
-    #graph-container { width: 100%; overflow-x: auto; margin-top: 16px; margin-bottom: 24px; }
+    #graph-container { width: 100%; overflow-x: auto; margin-top: 12px; margin-bottom: 20px; }
     #graph-container svg { display: block; margin: 0 auto; }
-
 
     /* ---- The board grid ---- */
     #chess-board {
@@ -361,6 +367,7 @@
       cursor: pointer;
       user-select: none;
       transition: filter 0.1s;
+      touch-action: manipulation;
     }
     .sq.light { background: var(--sq-light); }
     .sq.dark  { background: var(--sq-dark);  }
@@ -382,6 +389,7 @@
       width: 100%; height: 100%;
       transition: transform 0.12s ease;
       cursor: grab;
+      touch-action: manipulation;
     }
     .piece.white {
       color: #fff;
@@ -451,7 +459,6 @@
       gap: 10px;
       width: 260px;
       min-width: 200px;
-      /* Use align-self to match the board column height exactly */
       align-self: stretch;
       overflow: hidden;
     }
@@ -544,20 +551,19 @@
       border: 1px solid var(--border);
     }
     .btn-gray:hover {
-      background: var(--bg-hover);
+      background: var(--bg2);
       transform: translateY(-1px);
     }
     .btn-gray:active { transform: translateY(0); box-shadow: none; }
 
-    /* Move history — takes all remaining panel space */
+    /* Move history */
     .history-scroll {
       flex: 1;
-      min-height: 0;       /* REQUIRED: lets flex item shrink below content size */
+      min-height: 0;
       overflow-y: auto;
       scrollbar-width: thin;
       scrollbar-color: var(--border2) transparent;
     }
-    /* History card must also be a flex column with min-height:0 */
     .panel .card.history-card {
       display: flex;
       flex-direction: column;
@@ -624,6 +630,76 @@
       justify-content: center;
     }
     #promo-modal.open { display: flex; }
+
+    /* ================================================================
+       PHASE 6B: DRAW OFFER MODAL & BANNERS
+    ================================================================ */
+    #draw-offer-modal {
+      position: fixed; inset: 0; z-index: 200;
+      background: rgba(0,0,0,0.75);
+      backdrop-filter: blur(6px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+    }
+    #draw-offer-modal.open { display: flex; }
+    .draw-box {
+      background: var(--bg2);
+      border: 1px solid var(--border2);
+      border-radius: 14px;
+      padding: 28px;
+      text-align: center;
+      box-shadow: 0 32px 80px rgba(0,0,0,0.8);
+      animation: popIn 0.2s ease;
+      color: var(--text);
+    }
+    .draw-box h3 { font-size: 18px; font-weight: 600; margin-bottom: 12px; color: var(--text); }
+    .draw-box p { font-size: 14px; color: var(--text-muted); margin-bottom: 20px; }
+    
+    .draw-banner {
+      position: fixed;
+      top: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: var(--bg2);
+      border: 2px solid var(--border2);
+      border-radius: 8px;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      box-shadow: 0 12px 40px rgba(0,0,0,0.6);
+      z-index: 1000;
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 500;
+      animation: slideDown 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+    }
+    @keyframes slideDown {
+      from { top: -60px; opacity: 0; }
+      to   { top: 20px; opacity: 1; }
+    }
+    .banner-spinner {
+      width: 16px;
+      height: 16px;
+      border: 2px solid rgba(255,255,255,0.2);
+      border-top-color: var(--text);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+    
+    .btn-green.pulsing {
+      animation: pulseGreen 1.8s infinite;
+    }
+    @keyframes pulseGreen {
+      0% { box-shadow: 0 0 0 0 rgba(46, 204, 113, 0.7); }
+      70% { box-shadow: 0 0 0 10px rgba(46, 204, 113, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(46, 204, 113, 0); }
+    }
+
     .promo-box {
       background: var(--bg2);
       border: 1px solid var(--border2);
@@ -662,21 +738,6 @@
     .promo-label { font-size: 10px; text-align: center; margin-top: 4px; color: var(--text-muted); font-weight: 500; }
 
     /* ================================================================
-       GAME OVER OVERLAY
-    ================================================================ */
-    #gameover {
-      position: fixed; inset: 0; z-index: 100;
-      background: rgba(0,0,0,0.82);
-      backdrop-filter: blur(6px);
-      display: flex; align-items: center; justify-content: center;
-      opacity: 0;
-      pointer-events: none;
-      transition: opacity 0.35s;
-    }
-    #gameover.show { opacity: 1; pointer-events: all; }
-
-
-    /* ================================================================
        TOAST
     ================================================================ */
     #toast {
@@ -699,7 +760,7 @@
     #toast.ok   { border-color: var(--green); color: var(--green); }
 
     /* ================================================================
-       COLOR PICKER MODAL
+       COLOR / PRESET MODAL
     ================================================================ */
     #color-modal {
       position: fixed; inset: 0; z-index: 200;
@@ -714,30 +775,26 @@
       background: var(--bg2);
       border: 1px solid var(--border2);
       border-radius: 16px;
-      padding: 36px 40px;
+      padding: 30px 36px;
       text-align: center;
       box-shadow: 0 32px 80px rgba(0,0,0,0.8);
       animation: popIn 0.22s ease;
+      width: 420px;
     }
     .color-box h3 {
-      font-size: 16px;
+      font-size: 18px;
       font-weight: 700;
-      margin-bottom: 6px;
+      margin-bottom: 18px;
       color: var(--text);
-    }
-    .color-box p {
-      font-size: 12px;
-      color: var(--text-muted);
-      margin-bottom: 28px;
     }
     .color-cards {
       display: flex;
-      gap: 16px;
+      gap: 12px;
       justify-content: center;
     }
     .color-card {
-      width: 108px;
-      padding: 20px 12px 16px;
+      width: 100px;
+      padding: 16px 8px 12px;
       border-radius: 12px;
       background: var(--bg3);
       border: 2px solid var(--border2);
@@ -746,7 +803,7 @@
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
     }
     .color-card:hover {
       border-color: var(--accent);
@@ -756,7 +813,7 @@
     }
     .color-card:active { transform: translateY(-2px); }
     .color-card .cc-piece {
-      font-size: 48px;
+      font-size: 40px;
       line-height: 1;
     }
     .color-card.white-card .cc-piece {
@@ -767,7 +824,7 @@
       color: #1a1208;
       filter: drop-shadow(0 2px 4px rgba(0,0,0,0.4));
     }
-    .color-card.random-card .cc-piece { font-size: 42px; }
+    .color-card.random-card .cc-piece { font-size: 36px; }
     .cc-label {
       font-size: 13px;
       font-weight: 600;
@@ -777,11 +834,10 @@
       font-size: 10px;
       color: var(--text-muted);
       text-align: center;
-      line-height: 1.4;
+      line-height: 1.3;
     }
 
     @media (max-width: 820px) {
-      /* On narrow screens, let the page scroll (stack board + panel) */
       html, body, .app { overflow: visible; height: auto; }
       .content {
         flex-direction: column;
@@ -798,6 +854,95 @@
         --sq: clamp(40px, calc((100vw - 56px) / 8), 56px);
       }
     }
+
+    /* ================================================================
+       PHASE 6 ADDITIONS STYLING
+    ================================================================ */
+    .clock {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 18px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 6px;
+      background: var(--bg3);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      transition: var(--trans);
+      min-width: 76px;
+      text-align: center;
+      user-select: none;
+    }
+    .clock.active {
+      color: #fff;
+      background: #2b3a4a;
+      border-color: var(--accent);
+      box-shadow: 0 0 10px rgba(88,166,255,0.35);
+    }
+    .clock.warn {
+      color: var(--red);
+      background: rgba(248,81,73,0.1);
+      border-color: var(--red);
+    }
+    .captured-pieces {
+      display: flex;
+      gap: 2px;
+      align-items: center;
+      font-size: 13px;
+      margin-top: 3px;
+      flex-wrap: wrap;
+      min-height: 16px;
+      user-select: none;
+    }
+    .captured-piece-sym {
+      opacity: 0.7;
+    }
+    .captured-advantage {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--green);
+      margin-left: 5px;
+    }
+    .controls-row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      margin-top: 10px;
+    }
+    .controls-row .btn {
+      margin-top: 0;
+      padding: 8px 4px;
+      font-size: 12px;
+    }
+    .preset-section {
+      margin-bottom: 24px;
+    }
+    .preset-buttons {
+      display: flex;
+      gap: 8px;
+      justify-content: center;
+      margin-top: 8px;
+    }
+    .preset-btn {
+      padding: 8px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg3);
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: var(--trans);
+    }
+    .preset-btn:hover {
+      border-color: var(--accent);
+      background: rgba(88,166,255,0.05);
+    }
+    .preset-btn.active {
+      color: #fff;
+      background: var(--accent);
+      border-color: var(--accent);
+    }
   </style>
 </head>
 <body>
@@ -812,7 +957,7 @@
     </div>
     <div class="header-badge">
       <span class="badge">Pure Python</span>
-      <span class="badge green" id="depth-badge">Depth 3</span>
+      <span class="badge green" id="depth-badge">Depth 5</span>
     </div>
   </header>
 
@@ -828,12 +973,14 @@
         <div class="player-info">
           <div class="player-name">YourFish</div>
           <div class="player-label">Black · AI Engine</div>
+          <div class="captured-pieces" id="captured-top"></div>
         </div>
         <div class="player-right">
           <div class="thinking-pill" id="thinking-pill">
             <div class="spin"></div>
             Thinking…
           </div>
+          <div class="clock" id="clock-top">05:00</div>
         </div>
       </div>
 
@@ -841,7 +988,7 @@
       <div class="board-shell">
         <div class="rank-labels" id="rank-labels"></div>
         
-        <!-- CHANGED: Eval Bar -->
+        <!-- Eval Bar -->
         <div class="eval-bar-wrapper" id="eval-bar-wrapper">
           <div class="eval-bar-inner">
             <div class="eval-bar-black" id="eval-bar-black"></div>
@@ -864,6 +1011,10 @@
         <div class="player-info">
           <div class="player-name">You</div>
           <div class="player-label">White · Human</div>
+          <div class="captured-pieces" id="captured-bottom"></div>
+        </div>
+        <div class="player-right">
+          <div class="clock" id="clock-bottom">05:00</div>
         </div>
       </div>
 
@@ -880,7 +1031,7 @@
           <div class="status-msg"  id="st-msg">White to move</div>
           <div class="status-sub"  id="st-sub">Click or drag a piece to start</div>
           
-          <!-- CHANGED: Eval Bar Toggle -->
+          <!-- Eval Bar Toggle -->
           <div class="toggle-row">
             <span class="toggle-label">Eval bar</span>
             <label class="switch">
@@ -889,11 +1040,14 @@
             </label>
           </div>
 
-          <button class="btn btn-green" id="new-btn" onclick="openColorPicker()">⟳ New Game</button>
-          <div style="display:flex; gap:8px; margin-top:8px;">
-            <button class="btn btn-red" id="resign-btn" onclick="resignGame()" style="flex:1;">🏳️ Resign</button>
-            <button class="btn btn-gray" id="draw-btn" onclick="offerDraw()" style="flex:1;">🤝 Draw</button>
-            <button class="btn btn-gray" id="eval-btn" onclick="getEval()" style="flex:1;">📈 Eval</button>
+          <div class="controls-row">
+            <button class="btn btn-gray" id="new-btn" onclick="openColorPicker()">⟳ New</button>
+            <button class="btn btn-gray" id="flip-btn" onclick="flipBoard()">🔄 Flip</button>
+            <button class="btn btn-gray" id="undo-btn" onclick="undoMove()">↩ Undo</button>
+            <button class="btn btn-red" id="resign-btn" onclick="resignGame()">🏳 Resign</button>
+            <!-- PHASE 6B: Draw Buttons -->
+            <button class="btn btn-gray" id="offer-draw-btn" onclick="offerDraw()">½ Offer Draw</button>
+            <button class="btn btn-green pulsing" id="claim-draw-btn" style="display: none;" onclick="claimDraw()">½ Claim Draw</button>
           </div>
         </div>
       </div>
@@ -927,12 +1081,28 @@
   </div>
 </div>
 
+<!-- PHASE 6B: DRAW OFFER MODAL & BANNER -->
+<div id="draw-offer-modal">
+  <div class="draw-box">
+    <h3>Draw Offered</h3>
+    <p>The engine has offered a draw. Do you accept?</p>
+    <div style="display: flex; gap: 12px; justify-content: center;">
+      <button class="btn btn-green" onclick="acceptDraw()">Accept ½-½</button>
+      <button class="btn btn-gray" onclick="declineDraw()">Decline</button>
+    </div>
+  </div>
+</div>
+
+<div id="draw-banner" class="draw-banner" style="display: none;">
+  <div class="banner-spinner" id="draw-banner-spinner"></div>
+  <span id="draw-banner-text">Draw offered — waiting for response...</span>
+</div>
+
 <!-- ===================== GAME OVER ===================== -->
-<!-- CHANGED: Replaced simple game over modal with graph overlay -->
 <div id="gameover">
   <div class="graph-card">
     <div id="go-title" style="font-size: 22px; font-weight: bold; margin-bottom: 4px;">Game Over</div>
-    <div id="go-sub" style="font-size: 14px; color: #666;">Game evaluation history</div>
+    <div id="go-reason" style="font-size: 14px; color: #666; margin-bottom: 12px;">by checkmate</div>
     <div id="graph-container"></div>
     <div style="display:flex; gap:8px;">
       <button class="btn btn-green" onclick="closeGraphAndPlayAgain()" style="flex:1;">⟳ Play Again</button>
@@ -941,11 +1111,23 @@
   </div>
 </div>
 
-<!-- ===================== COLOR PICKER MODAL ===================== -->
+<!-- ===================== COLOR / PRESET MODAL ===================== -->
 <div id="color-modal">
-  <div class="color-box">
-    <h3>Choose Your Side</h3>
-    <p>Will you play White, Black, or Random?</p>
+  <div class="color-box" style="position: relative;">
+    <!-- PHASE 6B: New Game settings close option -->
+    <button onclick="closeColorPicker()" style="position: absolute; top: 18px; right: 18px; background: none; border: none; font-size: 20px; color: var(--text-muted); cursor: pointer; line-height: 1;" title="Close settings modal">✕</button>
+    <h3>New Game Settings</h3>
+    
+    <div class="preset-section">
+      <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">Select Time Control</p>
+      <div class="preset-buttons">
+        <button class="preset-btn" id="preset-bullet" onclick="selectPreset(60000, 0, 'preset-bullet')">Bullet 1+0</button>
+        <button class="preset-btn active" id="preset-blitz" onclick="selectPreset(300000, 3000, 'preset-blitz')">Blitz 5+3</button>
+        <button class="preset-btn" id="preset-rapid" onclick="selectPreset(600000, 0, 'preset-rapid')">Rapid 10+0</button>
+      </div>
+    </div>
+    
+    <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 12px;">Choose Your Side</p>
     <div class="color-cards">
       <div class="color-card white-card" onclick="startNewGame('white')">
         <div class="cc-piece">♙</div>
@@ -985,19 +1167,80 @@ const UNICODE = {
   k:'♚', q:'♛', r:'♜', b:'♝', n:'♞', p:'♟',
 };
 
+const AUDIO_CTX = new (window.AudioContext || window.webkitAudioContext)();
+
 // ============================================================
 // State
 // ============================================================
-let G = null;       // latest server state
-let selSq = null;   // selected square name ("e2")
-let legalTo = [];   // legal to-squares for selSq (base, no promo suffix)
-let busy = false;   // waiting for server response
+let G = null;               // latest server state
+let selSq = null;           // selected square name ("e2")
+let legalTo = [];           // legal to-squares for selSq (base, no promo suffix)
+let busy = false;           // waiting for server response
 let dragFrom = null;
+let manualFlip = false;
+let selectedLimit = 300000;
+let selectedIncrement = 3000;
+
+let pollTimer = null;
+let clockTimer = null;
+
+// PHASE 6B: Draw offer banner timeout
+let drawBannerTimeout = null;
 
 const ghost = document.getElementById('drag-ghost');
 
 // ============================================================
-// Build board DOM (once)
+// Web Audio Sound Synthesis (Phase 6)
+// ============================================================
+function playSound(type) {
+  if (AUDIO_CTX.state === 'suspended') {
+    AUDIO_CTX.resume();
+  }
+  
+  const osc = AUDIO_CTX.createOscillator();
+  const gain = AUDIO_CTX.createGain();
+  osc.connect(gain);
+  gain.connect(AUDIO_CTX.destination);
+  
+  const now = AUDIO_CTX.currentTime;
+  
+  if (type === 'move') {
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(440, now);
+    gain.gain.setValueAtTime(0.25, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+    osc.start(now);
+    osc.stop(now + 0.08);
+  } else if (type === 'capture') {
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(280, now);
+    gain.gain.setValueAtTime(0.35, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+    osc.start(now);
+    osc.stop(now + 0.12);
+  } else if (type === 'check') {
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(500, now);
+    osc.frequency.setValueAtTime(650, now + 0.09);
+    gain.gain.setValueAtTime(0.25, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+    osc.start(now);
+    osc.stop(now + 0.18);
+  } else if (type === 'gameover') {
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(523.25, now);       // C5
+    osc.frequency.setValueAtTime(659.25, now + 0.14); // E5
+    osc.frequency.setValueAtTime(783.99, now + 0.28); // G5
+    gain.gain.setValueAtTime(0.25, now);
+    gain.gain.setValueAtTime(0.25, now + 0.40);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.58);
+    osc.start(now);
+    osc.stop(now + 0.58);
+  }
+}
+
+// ============================================================
+// Build board DOM
 // ============================================================
 function buildBoard() {
   const board = document.getElementById('chess-board');
@@ -1006,7 +1249,7 @@ function buildBoard() {
   board.innerHTML = rl.innerHTML = fl.innerHTML = '';
 
   const humanSide = G?.human_side || 1;
-  const isFlipped = humanSide === -1;
+  const isFlipped = (humanSide === -1) !== manualFlip;
 
   // Render labels
   const ranks = isFlipped ? Array.from(RANKS).reverse() : Array.from(RANKS);
@@ -1026,7 +1269,6 @@ function buildBoard() {
   // Render squares
   for (let r_idx = 0; r_idx < 8; r_idx++) {
     for (let f_idx = 0; f_idx < 8; f_idx++) {
-      // If flipped, start from row 7 (rank 1) and col 7 (file h)
       const row = isFlipped ? 7 - r_idx : r_idx;
       const col = isFlipped ? 7 - f_idx : f_idx;
 
@@ -1049,48 +1291,145 @@ function buildBoard() {
 }
 
 // ============================================================
-// Render
+// Render State
 // ============================================================
 function render(st) {
+  const prevG = G;
   G = st;
+
   renderBoard(st);
   renderStatus(st);
   renderHistory(st);
+  renderCaptured(st);
+  renderClockDisplay();
+  
   document.getElementById('fen-box').textContent = st.fen;
 
   // Ensure board is rebuilt if flip state changed
   const currentFlip = document.getElementById('chess-board').firstChild?.dataset?.sq === 'h1';
-  const shouldFlip  = st.human_side === -1;
+  const shouldFlip  = (st.human_side === -1) !== manualFlip;
   if (currentFlip !== shouldFlip) {
     buildBoard();
   }
 
   // Update Player Labels
   const hSide = st.human_side === 1;
+  document.querySelector('#bar-human .player-name').textContent = 'You';
   document.querySelector('#bar-human .player-label').innerHTML = 
     (hSide ? 'White' : 'Black') + ' &middot; Human';
+  document.querySelector('#bar-engine .player-name').textContent = 'YourFish';
   document.querySelector('#bar-engine .player-label').innerHTML = 
     (hSide ? 'Black' : 'White') + ' &middot; AI Engine';
 
   // Active-turn glow on player bars
-  const humanTurn  = (st.side === st.human_side && st.status !== 'over' && !busy);
-  const engineTurn = (st.side !== st.human_side && st.status !== 'over') || busy;
+  const humanTurn  = (st.turn === (st.human_side === 1 ? 'w' : 'b') && st.status !== 'over' && !busy);
+  const engineTurn = (st.turn !== (st.human_side === 1 ? 'w' : 'b') && st.status !== 'over') || busy;
   document.getElementById('bar-human') .classList.toggle('active-turn', humanTurn);
   document.getElementById('bar-engine').classList.toggle('active-turn', engineTurn);
-  document.getElementById('thinking-pill').classList.toggle('show', busy);
+  document.getElementById('thinking-pill').classList.toggle('show', engineTurn);
 
   // Disable buttons if game is over
   document.getElementById('resign-btn').disabled = (st.status === 'over');
-  document.getElementById('draw-btn').disabled = (st.status === 'over');
+  document.getElementById('undo-btn').disabled = (st.history.length < 2 || engineTurn);
   
-  // CHANGED: Update Eval Bar
+  // Update Eval Bar
   updateEvalBar(st);
+
+  // Play relevant Web Audio Sound on changes
+  if (prevG && st.history.length > prevG.history.length) {
+    if (st.status === 'over') {
+      playSound('gameover');
+    } else if (st.in_check) {
+      playSound('check');
+    } else {
+      const oldCaps = prevG.captured_by_white.length + prevG.captured_by_black.length;
+      const newCaps = st.captured_by_white.length + st.captured_by_black.length;
+      if (newCaps > oldCaps) {
+        playSound('capture');
+      } else {
+        playSound('move');
+      }
+    }
+  }
 
   if (st.status === 'over') {
     clearTimeout(gameOverTimeout);
     gameOverTimeout = setTimeout(() => {
-      showGraphOverlay(st.result);
+      showGraphOverlay(st.result, st.reason);
     }, 800);
+  }
+
+  // PHASE 6B: Offer Draw and Claim Draw button visibility
+  const offerBtn = document.getElementById('offer-draw-btn');
+  const claimBtn = document.getElementById('claim-draw-btn');
+  const isHumanTurn = (st.turn === (st.human_side === 1 ? 'w' : 'b'));
+  
+  if (offerBtn) {
+    if (st.status !== 'over' && isHumanTurn && !st.draw_offer?.pending && !busy) {
+      offerBtn.style.display = 'inline-block';
+    } else {
+      offerBtn.style.display = 'none';
+    }
+  }
+  
+  if (claimBtn) {
+    if (st.draw_claimable && st.status !== 'over') {
+      claimBtn.style.display = 'inline-block';
+    } else {
+      claimBtn.style.display = 'none';
+    }
+  }
+
+  // PHASE 6B: Manage blocking Draw Offer modal
+  const drawOfferModal = document.getElementById('draw-offer-modal');
+  if (drawOfferModal) {
+    const aiOffered = st.draw_offer?.pending && st.draw_offer.offered_by !== (st.human_side === 1 ? 'w' : 'b');
+    drawOfferModal.classList.toggle('open', !!aiOffered);
+  }
+
+  // PHASE 6B: Draw banner logic
+  const drawBanner = document.getElementById('draw-banner');
+  const drawBannerText = document.getElementById('draw-banner-text');
+  const drawBannerSpinner = document.getElementById('draw-banner-spinner');
+  const humanSideStr = st.human_side === 1 ? 'w' : 'b';
+
+  if (drawBanner) {
+    if (st.draw_offer?.pending && st.draw_offer.offered_by === humanSideStr) {
+      // Human offered draw, waiting for engine
+      if (drawBannerTimeout) {
+        clearTimeout(drawBannerTimeout);
+        drawBannerTimeout = null;
+      }
+      drawBanner.style.display = 'flex';
+      drawBanner.style.opacity = '1';
+      if (drawBannerSpinner) drawBannerSpinner.style.display = 'block';
+      if (drawBannerText) drawBannerText.textContent = 'Draw offered — waiting for response...';
+    } else if (st.ai_declined_draw) {
+      // Engine declined the draw offer
+      if (drawBannerTimeout) {
+        clearTimeout(drawBannerTimeout);
+      }
+      drawBanner.style.display = 'flex';
+      drawBanner.style.opacity = '1';
+      if (drawBannerSpinner) drawBannerSpinner.style.display = 'none';
+      if (drawBannerText) drawBannerText.textContent = 'The engine declines the draw offer';
+      
+      drawBannerTimeout = setTimeout(() => {
+        // Fade out transition
+        drawBanner.style.transition = 'opacity 0.5s ease';
+        drawBanner.style.opacity = '0';
+        drawBannerTimeout = setTimeout(() => {
+          drawBanner.style.display = 'none';
+          drawBanner.style.transition = '';
+          drawBannerTimeout = null;
+        }, 500);
+      }, 3000);
+    } else if (!st.draw_offer?.pending) {
+      // No draw offer pending (unless we are showing the declined message transition)
+      if (!drawBannerTimeout) {
+        drawBanner.style.display = 'none';
+      }
+    }
   }
 }
 
@@ -1106,40 +1445,72 @@ function renderBoard(st) {
       const el   = document.getElementById('s' + name);
       if (!el) continue;
 
-      // Reset classes (keep light/dark)
-      el.classList.remove('lm-from','lm-to','selected','legal','in-check','no-hover');
-      el.innerHTML = '';
-
-      if (name === lmf) el.classList.add('lm-from');
-      if (name === lmt) el.classList.add('lm-to');
-      if (name === selSq) el.classList.add('selected');
-      if (st.in_check && st.king_sq === name) el.classList.add('in-check');
-
       const isLegalTarget = legalTo.includes(name);
-      if (isLegalTarget) {
-        el.classList.add('legal');
-        const sym = brd[row][col];
-        if (sym && sym !== '.') {
-          const ring = document.createElement('div');
-          ring.className = 'capture-ring';
-          el.appendChild(ring);
+
+      // Update classes incrementally instead of wiping out the className
+      el.classList.toggle('lm-from', name === lmf);
+      el.classList.toggle('lm-to', name === lmt);
+      el.classList.toggle('selected', name === selSq);
+      el.classList.toggle('in-check', !!(st.in_check && st.king_sq === name));
+      el.classList.toggle('legal', isLegalTarget);
+
+      const sym = brd[row][col];
+      const hasPiece = sym && sym !== '.';
+
+      // 1. Piece Management
+      let pieceEl = el.querySelector('.piece');
+      if (hasPiece) {
+        const isWhite = sym === sym.toUpperCase();
+        const expectedText = UNICODE[sym] || sym;
+        const expectedClass = 'piece ' + (isWhite ? 'white' : 'black');
+        
+        if (pieceEl) {
+          if (pieceEl.textContent !== expectedText) {
+            pieceEl.textContent = expectedText;
+          }
+          if (pieceEl.className !== expectedClass) {
+            pieceEl.className = expectedClass;
+          }
         } else {
-          const dot = document.createElement('div');
-          dot.className = 'move-dot';
-          el.appendChild(dot);
+          // Clear any leftovers before adding the new piece
+          el.innerHTML = '';
+          pieceEl = document.createElement('div');
+          pieceEl.className = expectedClass;
+          pieceEl.textContent = expectedText;
+          pieceEl.draggable = true;
+          pieceEl.addEventListener('dragstart', e => onDragStart(e, name, sym, isWhite));
+          pieceEl.addEventListener('dragend',   () => onDragEnd());
+          el.appendChild(pieceEl);
+        }
+      } else {
+        if (pieceEl) {
+          pieceEl.remove();
         }
       }
 
-      const sym = brd[row][col];
-      if (sym && sym !== '.') {
-        const isWhite = sym === sym.toUpperCase();
-        const p = document.createElement('div');
-        p.className = 'piece ' + (isWhite ? 'white' : 'black');
-        p.textContent = UNICODE[sym] || sym;
-        p.draggable = true;
-        p.addEventListener('dragstart', e => onDragStart(e, name, sym, isWhite));
-        p.addEventListener('dragend',   () => onDragEnd());
-        el.appendChild(p);
+      // 2. Legal Moves & Capture Rings Management
+      let dotEl = el.querySelector('.move-dot');
+      let ringEl = el.querySelector('.capture-ring');
+
+      if (isLegalTarget) {
+        if (hasPiece) {
+          if (dotEl) dotEl.remove();
+          if (!ringEl) {
+            ringEl = document.createElement('div');
+            ringEl.className = 'capture-ring';
+            el.appendChild(ringEl);
+          }
+        } else {
+          if (ringEl) ringEl.remove();
+          if (!dotEl) {
+            dotEl = document.createElement('div');
+            dotEl.className = 'move-dot';
+            el.appendChild(dotEl);
+          }
+        }
+      } else {
+        if (dotEl) dotEl.remove();
+        if (ringEl) ringEl.remove();
       }
     }
   }
@@ -1151,40 +1522,46 @@ function renderStatus(st) {
   const sub   = document.getElementById('st-sub');
 
   if (busy) {
-    emoji.textContent = '🤔';
-    msg.textContent   = 'Engine is thinking…';
-    sub.textContent   = 'Alpha-beta minimax, depth 3';
+    emoji.textContent = '🤖';
+    msg.textContent   = 'YourFish is thinking…';
+    sub.textContent   = 'Searching engine lines';
     return;
   }
   if (st.status === 'over') {
     const r = st.result || '';
+    const reas = st.reason || '';
     if (r.includes('White wins')) { emoji.textContent='🏆'; msg.textContent='White won!'; }
     else if (r.includes('Black wins')) { emoji.textContent='🏆'; msg.textContent='Black won!'; }
-    else { emoji.textContent='🤝'; msg.textContent="It's a draw!"; }
-    sub.textContent = r;
+    else { emoji.textContent='🤝'; msg.textContent="Draw game"; }
+    sub.textContent = `${r} ${reas}`;
     return;
   }
-  if (st.side === st.human_side) {
+  
+  const isHumanTurn = (st.turn === (st.human_side === 1 ? 'w' : 'b'));
+  if (isHumanTurn) {
     emoji.textContent = st.human_side === 1 ? '♙' : '♟';
     msg.textContent   = `Your turn (${st.human_side === 1 ? 'White' : 'Black'})`;
-    sub.textContent   = st.in_check ? '⚠️ You are in check!' : 'Click or drag a piece';
+    sub.textContent   = st.in_check ? '⚠️ You are in check!' : 'Make your move';
   } else {
     emoji.textContent = '🤖';
-    msg.textContent   = `Engine (${st.human_side === 1 ? 'Black' : 'White'}) to move`;
+    msg.textContent   = `Engine is computing…`;
     sub.textContent   = '';
   }
 }
 
 function renderHistory(st) {
   const scroll = document.getElementById('history-scroll');
-  const empty  = document.getElementById('history-empty');
   const hist   = st.history || [];
 
-  // Remove old rows
-  scroll.querySelectorAll('.move-row').forEach(r => r.remove());
+  scroll.innerHTML = '';
 
-  if (!hist.length) { empty.style.display = ''; return; }
-  empty.style.display = 'none';
+  if (!hist.length) { 
+    const empty = document.createElement('div');
+    empty.className = 'history-empty';
+    empty.textContent = 'No moves yet';
+    scroll.appendChild(empty);
+    return; 
+  }
 
   for (let i = 0; i < hist.length; i += 2) {
     const row = document.createElement('div');
@@ -1209,11 +1586,128 @@ function renderHistory(st) {
 
     scroll.appendChild(row);
   }
+
+  // PHASE 6B: Append centered bold ½-½ row on draw
+  if (st.status === 'over' && st.result && st.result.toLowerCase().includes('draw')) {
+    const drawRow = document.createElement('div');
+    drawRow.className = 'move-row';
+    drawRow.style.justifyContent = 'center';
+    drawRow.style.fontWeight = 'bold';
+    drawRow.style.color = 'var(--text-muted)';
+    drawRow.textContent = '½-½';
+    scroll.appendChild(drawRow);
+  }
+
   scroll.scrollTop = scroll.scrollHeight;
 }
 
 // ============================================================
-// Interaction
+// Captured Pieces Display (Phase 6)
+// ============================================================
+function renderCaptured(st) {
+  const capTop = document.getElementById('captured-top');
+  const capBottom = document.getElementById('captured-bottom');
+  capTop.innerHTML = '';
+  capBottom.innerHTML = '';
+  
+  const capW = st.captured_by_white || []; // Black pieces captured by White
+  const capB = st.captured_by_black || []; // White pieces captured by Black
+  
+  const pieceValues = { 'p': 1, 'n': 3, 'b': 3, 'r': 5, 'q': 9, 'P': 1, 'N': 3, 'B': 3, 'R': 5, 'Q': 9 };
+  
+  function getScore(list) {
+    return list.reduce((sum, p) => sum + (pieceValues[p] || 0), 0);
+  }
+  
+  const scoreW = getScore(capW);
+  const scoreB = getScore(capB);
+  
+  function renderList(list, container, adv) {
+    const sorted = [...list].sort((a, b) => pieceValues[b] - pieceValues[a]);
+    sorted.forEach(p => {
+      const span = document.createElement('span');
+      span.className = 'captured-piece-sym';
+      span.textContent = UNICODE[p] || p;
+      container.appendChild(span);
+    });
+    if (adv > 0) {
+      const advSpan = document.createElement('span');
+      advSpan.className = 'captured-advantage';
+      advSpan.textContent = `+${adv}`;
+      container.appendChild(advSpan);
+    }
+  }
+  
+  const isFlipped = (st.human_side === -1) !== manualFlip;
+  
+  if (isFlipped) {
+    // White at top, Black at bottom
+    renderList(capW, capTop, scoreW > scoreB ? scoreW - scoreB : 0);
+    renderList(capB, capBottom, scoreB > scoreW ? scoreB - scoreW : 0);
+  } else {
+    // Black at top, White at bottom
+    renderList(capB, capTop, scoreB > scoreW ? scoreB - scoreW : 0);
+    renderList(capW, capBottom, scoreW > scoreB ? scoreW - scoreB : 0);
+  }
+}
+
+// ============================================================
+// Clock Display & Countdown (Phase 6)
+// ============================================================
+function formatTime(ms) {
+  const secTotal = Math.ceil(ms / 1000);
+  const min = Math.floor(secTotal / 60);
+  const sec = secTotal % 60;
+  return min + ":" + (sec < 10 ? "0" : "") + sec;
+}
+
+function renderClockDisplay() {
+  if (!G) return;
+  
+  const topClock = document.getElementById('clock-top');
+  const bottomClock = document.getElementById('clock-bottom');
+  
+  const isFlipped = (G.human_side === -1) !== manualFlip;
+  
+  let whiteTime = G.white_time_ms;
+  let blackTime = G.black_time_ms;
+  
+  if (G.status === 'playing' && G.last_move_time !== null) {
+    const elapsed = Date.now() - G.last_move_time;
+    if (G.turn === 'w') {
+      whiteTime = Math.max(0, whiteTime - elapsed);
+    } else {
+      blackTime = Math.max(0, blackTime - elapsed);
+    }
+  }
+  
+  if (isFlipped) {
+    topClock.textContent = formatTime(whiteTime);
+    bottomClock.textContent = formatTime(blackTime);
+    topClock.classList.toggle('active', G.turn === 'w' && G.status === 'playing');
+    bottomClock.classList.toggle('active', G.turn === 'b' && G.status === 'playing');
+    topClock.classList.toggle('warn', whiteTime < 20000 && G.status === 'playing');
+    bottomClock.classList.toggle('warn', blackTime < 20000 && G.status === 'playing');
+  } else {
+    topClock.textContent = formatTime(blackTime);
+    bottomClock.textContent = formatTime(whiteTime);
+    topClock.classList.toggle('active', G.turn === 'b' && G.status === 'playing');
+    bottomClock.classList.toggle('active', G.turn === 'w' && G.status === 'playing');
+    topClock.classList.toggle('warn', blackTime < 20000 && G.status === 'playing');
+    bottomClock.classList.toggle('warn', whiteTime < 20000 && G.status === 'playing');
+  }
+}
+
+function startClocks() {
+  if (clockTimer) clearInterval(clockTimer);
+  clockTimer = setInterval(() => {
+    if (!G || G.status !== 'playing' || G.last_move_time === null) return;
+    renderClockDisplay();
+  }, 100);
+}
+
+// ============================================================
+// Interactions
 // ============================================================
 function getPiece(name) {
   if (!G) return null;
@@ -1223,15 +1717,14 @@ function getPiece(name) {
 }
 
 function onSqClick(name) {
-  if (!G || busy || G.status === 'over' || G.side !== G.human_side) return;
+  const isHumanTurn = (G?.turn === (G?.human_side === 1 ? 'w' : 'b'));
+  if (!G || busy || G.status === 'over' || !isHumanTurn) return;
 
-  // Move if this is a legal target
   if (selSq && legalTo.includes(name)) {
     attemptMove(selSq, name);
     return;
   }
 
-  // Select a human piece (White if human_side=1, Black if human_side=-1)
   const sym = getPiece(name);
   if (sym && sym !== '.') {
     const isWhitePiece = sym === sym.toUpperCase();
@@ -1243,7 +1736,6 @@ function onSqClick(name) {
     }
   }
 
-  // Deselect
   selSq  = null;
   legalTo = [];
   renderBoard(G);
@@ -1252,13 +1744,11 @@ function onSqClick(name) {
 function computeLegalTo(fromSq) {
   const map = G?.legal_moves || {};
   const list = map[fromSq] || [];
-  // Strip promotion suffix, de-duplicate
   return [...new Set(list.map(t => t.slice(0, 2)))];
 }
 
 function attemptMove(from, to) {
   const sym = getPiece(from);
-  // Check for pawn promotion (rank 8 for White pawn, rank 1 for Black pawn)
   if ((sym === 'P' && to[1] === '8') || (sym === 'p' && to[1] === '1')) {
     const isWhitePromo = sym === 'P';
     openPromoModal(from, to, isWhitePromo);
@@ -1274,13 +1764,12 @@ async function sendMove(from, to, promo) {
   renderStatus(G);
   renderBoard(G);
 
-  // Update player bar immediately
   document.getElementById('bar-engine').classList.add('active-turn');
   document.getElementById('bar-human').classList.remove('active-turn');
   document.getElementById('thinking-pill').classList.add('show');
 
   try {
-    const res  = await fetch('/api/move', {
+    const res  = await fetch('/move', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ from, to, promotion: promo }),
@@ -1289,48 +1778,35 @@ async function sendMove(from, to, promo) {
     if (!res.ok) {
       toast(data.error || 'Illegal move', 'err');
       busy = false;
+      render(G);
     } else {
-      render(data);
       busy = false;
-      checkEngineTurn();
+      render(data);
     }
   } catch {
     toast('Connection error — is the server running?', 'err');
     busy = false;
-  }
-}
-
-async function checkEngineTurn() {
-  if (!G || G.status === 'over' || G.side === G.human_side) return;
-  
-  busy = true;
-  renderStatus(G);
-  document.getElementById('bar-engine').classList.add('active-turn');
-  document.getElementById('bar-human').classList.remove('active-turn');
-  document.getElementById('thinking-pill').classList.add('show');
-  
-  try {
-    const res = await fetch('/api/engine_move', { method: 'POST' });
-    const data = await res.json();
-    if (res.ok) {
-      render(data);
-      if (data.engine_move && data.status !== 'over') {
-        toast('Engine played ' + data.engine_move, 'ok');
-      }
-    } else {
-      toast(data.error || 'Engine move failed', 'err');
-    }
-  } catch {
-    toast('Connection error getting engine move', 'err');
-  } finally {
-    busy = false;
-    document.getElementById('thinking-pill').classList.remove('show');
-    if (G) renderStatus(G);
+    render(G);
   }
 }
 
 function openColorPicker() {
   document.getElementById('color-modal').classList.add('open');
+}
+
+// PHASE 6B: Close color settings modal
+function closeColorPicker() {
+  document.getElementById('color-modal').classList.remove('open');
+}
+
+function selectPreset(limit, inc, btnId) {
+  selectedLimit = limit;
+  selectedIncrement = inc;
+  
+  document.querySelectorAll('.preset-btn').forEach(btn => {
+    btn.classList.remove('active');
+  });
+  document.getElementById(btnId).classList.add('active');
 }
 
 async function startNewGame(color) {
@@ -1342,20 +1818,94 @@ async function startNewGame(color) {
   ghost.style.display = 'none';
   document.getElementById('thinking-pill').classList.remove('show');
   
+  // PHASE 6B: Clear draw offer UI and timeouts
+  if (drawBannerTimeout) {
+    clearTimeout(drawBannerTimeout);
+    drawBannerTimeout = null;
+  }
+  const drawBanner = document.getElementById('draw-banner');
+  if (drawBanner) {
+    drawBanner.style.display = 'none';
+    drawBanner.style.opacity = '';
+    drawBanner.style.transition = '';
+  }
+  const drawOfferModal = document.getElementById('draw-offer-modal');
+  if (drawOfferModal) {
+    drawOfferModal.classList.remove('open');
+  }
+  
   try {
-    const res  = await fetch('/api/new', { 
+    const res  = await fetch('/new_game', { 
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ color })
+      body: JSON.stringify({ color, time_limit_ms: selectedLimit, increment_ms: selectedIncrement })
     });
     const data = await res.json();
     render(data);
     const playedCol = data.human_side === 1 ? 'White' : 'Black';
     toast(`New game started. You are playing ${playedCol}`, 'ok');
-    
-    checkEngineTurn();
   } catch {
     toast('Could not start new game', 'err');
+  }
+}
+
+// PHASE 6B: Draw Offer and Claims API calls
+async function offerDraw() {
+  if (!G || G.status === 'over') return;
+  if (busy) {
+    toast('Cannot offer draw while the engine is thinking!', 'err');
+    return;
+  }
+  try {
+    const res = await fetch('/offer_draw', { method: 'POST' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    render(data);
+  } catch (err) {
+    console.error(err);
+    toast('Could not offer draw', 'err');
+  }
+}
+
+async function claimDraw() {
+  if (!G || G.status === 'over') return;
+  try {
+    const res = await fetch('/claim_draw', { method: 'POST' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    render(data);
+    toast('Draw claimed successfully!', 'ok');
+  } catch (err) {
+    console.error(err);
+    toast('Could not claim draw', 'err');
+  }
+}
+
+async function acceptDraw() {
+  try {
+    const res = await fetch('/accept_draw', { method: 'POST' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const drawOfferModal = document.getElementById('draw-offer-modal');
+    if (drawOfferModal) drawOfferModal.classList.remove('open');
+    render(data);
+  } catch (err) {
+    console.error(err);
+    toast('Could not accept draw', 'err');
+  }
+}
+
+async function declineDraw() {
+  try {
+    const res = await fetch('/decline_draw', { method: 'POST' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const drawOfferModal = document.getElementById('draw-offer-modal');
+    if (drawOfferModal) drawOfferModal.classList.remove('open');
+    render(data);
+  } catch (err) {
+    console.error(err);
+    toast('Could not decline draw', 'err');
   }
 }
 
@@ -1366,7 +1916,7 @@ async function resignGame() {
     return;
   }
   try {
-    const res = await fetch('/api/resign', { method: 'POST' });
+    const res = await fetch('/resign', { method: 'POST' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     render(data);
@@ -1376,46 +1926,36 @@ async function resignGame() {
   }
 }
 
-async function offerDraw() {
-  if (!G || G.status === 'over') return;
-  if (busy) {
-    toast('Cannot offer draw while the engine is thinking!', 'err');
-    return;
-  }
-  // Let's assume the engine always accepts a draw for simplicity
+async function undoMove() {
+  if (!G || busy) return;
   try {
-    const res = await fetch('/api/draw', { method: 'POST' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    render(data);
-  } catch (err) {
-    console.error(err);
-    toast('Could not offer draw', 'err');
+    const res = await fetch('/undo', { method: 'POST' });
+    if (!res.ok) {
+      const data = await res.json();
+      toast(data.error || 'Cannot undo', 'err');
+    } else {
+      const data = await res.json();
+      render(data);
+      toast('Retracted last two moves', 'ok');
+    }
+  } catch {
+    toast('Could not undo move', 'err');
   }
 }
 
-async function getEval() {
-  if (!G || busy) return;
-  try {
-    const res = await fetch('/api/eval', { method: 'GET' });
-    const data = await res.json();
-    if (res.ok) {
-      toast(`Evaluation: ${data.eval} centipawns`, 'ok');
-    } else {
-      toast('Failed to get eval', 'err');
-    }
-  } catch {
-    toast('Could not fetch evaluation', 'err');
-  }
+function flipBoard() {
+  manualFlip = !manualFlip;
+  buildBoard();
+  if (G) render(G);
 }
 
 // ============================================================
 // Drag & Drop
 // ============================================================
 function onDragStart(e, name, sym, isWhite) {
-  if (!G || G.side !== G.human_side || busy || G.status === 'over') { e.preventDefault(); return; }
+  const isHumanTurn = (G?.turn === (G?.human_side === 1 ? 'w' : 'b'));
+  if (!G || !isHumanTurn || busy || G.status === 'over') { e.preventDefault(); return; }
   
-  // Only allow dragging human's pieces
   const isHumanPiece = (G.human_side === 1 && isWhite) || (G.human_side === -1 && !isWhite);
   if (!isHumanPiece) { e.preventDefault(); return; }
 
@@ -1427,12 +1967,10 @@ function onDragStart(e, name, sym, isWhite) {
   ghost.className   = 'piece ' + (isWhite ? 'white' : 'black');
   ghost.style.display = 'block';
 
-  // Hide native ghost
   const blankImg = new Image();
   blankImg.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAEALAAAAAABAAEAAAICRAEAOw==';
   e.dataTransfer.setDragImage(blankImg, 0, 0);
 
-  // Add dragging class with small delay
   requestAnimationFrame(() => {
     const pieceEl = document.querySelector('#s' + name + ' .piece');
     if (pieceEl) pieceEl.classList.add('dragging');
@@ -1513,13 +2051,17 @@ function openPromoModal(from, to, isWhite) {
   modal.classList.add('open');
 }
 
-// Close promo modal on backdrop click
 document.getElementById('promo-modal').addEventListener('click', function(e) {
   if (e.target === this) this.classList.remove('open');
 });
 
+// PHASE 6B: Dismiss settings modal on background click
+document.getElementById('color-modal').addEventListener('click', function(e) {
+  if (e.target === this) this.classList.remove('open');
+});
+
 // ============================================================
-// CHANGED: Eval Bar Logic
+// Eval Bar Logic (Phase 7)
 // ============================================================
 function updateEvalBar(st) {
   if (st.status === 'over') {
@@ -1535,11 +2077,9 @@ function updateEvalBar(st) {
   }
   
   let cp = st.current_eval || 0;
-  // Cap cp at +/- 1000 before formula
   if (cp > 1000) cp = 1000;
   if (cp < -1000) cp = -1000;
   
-  // Lichess sigmoid formula
   let winPct = 50 + 50 * (2 / (1 + Math.exp(-0.004 * cp)) - 1);
   
   document.getElementById('eval-bar-white').style.height = winPct + '%';
@@ -1571,19 +2111,50 @@ function loadEvalBarPreference() {
 }
 
 // ============================================================
-// CHANGED: Game Over Overlay & SVG Graph
+// Game Over Overlay & SVG Graph (Phase 7)
 // ============================================================
 let gameOverTimeout = null;
 
-async function showGraphOverlay(result) {
+async function showGraphOverlay(result, reason) {
   const ov = document.getElementById('gameover');
   const title = document.getElementById('go-title');
-  title.textContent = result || 'Game Over';
+  const reas = document.getElementById('go-reason');
+  
+  // PHASE 6B: Map draw reasons and format header
+  let displayTitle = result || 'Game Over';
+  let displayReason = reason || '';
+  
+  if (result && result.toLowerCase().includes('draw')) {
+    displayTitle = '½-½';
+    
+    // Map reason
+    const reasonLower = (reason || '').toLowerCase();
+    if (reasonLower.includes('stalemate')) {
+      displayReason = 'Draw — Stalemate';
+    } else if (reasonLower.includes('50-move')) {
+      displayReason = 'Draw — 50-move rule';
+    } else if (reasonLower.includes('75-move')) {
+      displayReason = 'Draw — 75-move rule';
+    } else if (reasonLower.includes('threefold')) {
+      displayReason = 'Draw — Threefold repetition';
+    } else if (reasonLower.includes('fivefold')) {
+      displayReason = 'Draw — Fivefold repetition';
+    } else if (reasonLower.includes('insufficient')) {
+      displayReason = 'Draw — Insufficient material';
+    } else if (reasonLower.includes('agreement')) {
+      displayReason = 'Draw — By agreement ½-½';
+    } else {
+      displayReason = 'Draw';
+    }
+  }
+  
+  title.textContent = displayTitle;
+  reas.textContent = displayReason;
   
   ov.classList.add('show');
   
   try {
-    const res = await fetch('/api/eval_history');
+    const res = await fetch('/eval_history');
     const history = await res.json();
     drawGraph(history);
   } catch (err) {
@@ -1631,7 +2202,6 @@ function drawGraph(history) {
   
   const zeroY = mapY(0);
   
-  // Gridlines
   const yVals = [-600, -400, -200, 0, 200, 400, 600];
   yVals.forEach(v => {
     const y = mapY(v);
@@ -1660,7 +2230,6 @@ function drawGraph(history) {
     svg.appendChild(label);
   });
   
-  // X axis
   const xAxis = document.createElementNS(ns, "line");
   xAxis.setAttribute("x1", padding);
   xAxis.setAttribute("y1", padding + plotH);
@@ -1670,7 +2239,6 @@ function drawGraph(history) {
   xAxis.setAttribute("stroke-width", "1");
   svg.appendChild(xAxis);
   
-  // X labels
   for (let i = 0; i < total; i += 5) {
     const mn = history[i].move_number;
     const x = mapX(i);
@@ -1686,7 +2254,6 @@ function drawGraph(history) {
   
   let pts = history.map((h, i) => `${mapX(i)},${mapY(h.cp)}`).join(" ");
   
-  // Polygons
   const polyTop = document.createElementNS(ns, "polygon");
   polyTop.setAttribute("points", `${mapX(0)},${zeroY} ${pts} ${mapX(total-1)},${zeroY}`);
   polyTop.setAttribute("fill", "rgba(240,217,181,0.5)");
@@ -1722,7 +2289,6 @@ function drawGraph(history) {
   svg.appendChild(polyTop);
   svg.appendChild(polyBot);
   
-  // Line
   const polyline = document.createElementNS(ns, "polyline");
   polyline.setAttribute("points", pts);
   polyline.setAttribute("fill", "none");
@@ -1732,7 +2298,6 @@ function drawGraph(history) {
   polyline.setAttribute("stroke-linecap", "round");
   svg.appendChild(polyline);
   
-  // Data points
   for (let i = 0; i < total; i++) {
     const h = history[i];
     const x = mapX(i);
@@ -1799,12 +2364,14 @@ function toast(msg, type = '') {
 }
 
 // ============================================================
-// Keyboard shortcut
+// Keyboard shortcuts
 // ============================================================
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     selSq = null; legalTo = [];
     document.getElementById('promo-modal').classList.remove('open');
+    // PHASE 6B: Dismiss settings modal on Escape key press
+    document.getElementById('color-modal').classList.remove('open');
     if (G) renderBoard(G);
   }
   if (e.key === 'n' && (e.ctrlKey || e.metaKey)) {
@@ -1819,26 +2386,35 @@ document.addEventListener('keydown', e => {
 async function init() {
   loadEvalBarPreference();
   buildBoard();
+  
+  // Start clock timer client-side interval immediately
+  startClocks();
+  
   try {
-    const res  = await fetch('/api/state');
+    const res  = await fetch('/state');
     const data = await res.json();
     render(data);
-    checkEngineTurn();
   } catch {
     toast('Cannot reach server — make sure server.py is running', 'err');
   }
+  
+  // Set up polling state every 300ms
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(async () => {
+    if (busy) return;
+    try {
+      const res = await fetch('/state');
+      if (res.ok) {
+        const data = await res.json();
+        render(data);
+      }
+    } catch (err) {
+      console.error("Poll error:", err);
+    }
+  }, 300);
 }
 
 init();
-
-// VERIFY: Eval bar moves smoothly after every move (human and engine)
-// VERIFY: Toggle hides bar and board recenters with no layout shift
-// VERIFY: Win% never reaches exactly 0% or 100% except at checkmate
-// VERIFY: Post-match overlay appears 800ms after game_over = true
-// VERIFY: SVG graph plots exactly eval_history.length data points
-// VERIFY: Blunder markers appear only on swings > 150cp
-// VERIFY: Play again resets board AND closes overlay AND clears eval_history
-// VERIFY: Eval bar toggle preference persists across page refresh
 </script>
 </body>
 </html>
