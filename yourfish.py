@@ -260,6 +260,8 @@ class Move:
         'promotion', 'is_castling', 'is_en_passant',
         # Saved state for unmake
         '_prev_castling', '_prev_ep', '_prev_halfmove',
+        # NNUE accumulator snapshot (set by make_move_v2)
+        '_accum_mailbox_snap',
     )
 
     def __init__(self, from_sq: int, to_sq: int, piece: int,
@@ -277,6 +279,8 @@ class Move:
         self._prev_castling: Optional[List[bool]] = None
         self._prev_ep: Optional[int] = None
         self._prev_halfmove: int = 0
+        # Filled in by make_move_v2 for NNUE accumulator undo
+        self._accum_mailbox_snap: Optional[List[int]] = None
 
     def __repr__(self) -> str:
         """Return human-readable move string."""
@@ -984,7 +988,7 @@ def get_game_phase(board: Board) -> int:
         elif p == wQ: phase += 4
     return min(phase, 24)
 
-def _evaluate_components(board: Board) -> dict:
+def _evaluate_components(board: Board, quiescence: bool = False) -> dict:
     comps = {
         'mg_mat': 0, 'eg_mat': 0, 'mg_pst': 0, 'eg_pst': 0,
         'pawns': 0, 'king_safety': 0, 'rooks': 0, 'bishops': 0,
@@ -1026,11 +1030,11 @@ def _evaluate_components(board: Board) -> dict:
     comps['king_safety'] = evaluate_king_safety(board, w_files, b_files)
     comps['rooks'] = evaluate_rooks(board, w_files, b_files)
     comps['bishops'] = evaluate_bishops(board)
-    comps['mobility'] = evaluate_mobility(board)
+    comps['mobility'] = evaluate_mobility(board) if not quiescence else 0
     comps['tempo'] = 15 if board.side == 1 else -15
     return comps
 
-def evaluate(board: Board) -> int:
+def evaluate(board: Board, quiescence: bool = False) -> int:
     """Comprehensive evaluation returning score from White's perspective (cp).
 
     If NNUE weights are loaded (via --nnue flag or load_nnue()), delegates to
@@ -1039,10 +1043,14 @@ def evaluate(board: Board) -> int:
     """
     # --- NNUE path ---
     if _nnue_weights is not None and _nnue_accum is not None:
-        return nnue_evaluate(_nnue_accum, board.side, _nnue_weights)
+        score = nnue_evaluate(_nnue_accum, board.side, _nnue_weights)
+        # # PHASE 6B: Contempt factor (adds 50cp from Black's perspective)
+        if board.side == -1:
+            score -= 50
+        return score
 
     # --- Handcrafted fallback (Phase 3 eval) ---
-    comps = _evaluate_components(board)
+    comps = _evaluate_components(board, quiescence)
     phase = get_game_phase(board)
 
     mg_score = (comps['mg_mat'] + comps['mg_pst'] + comps['king_safety'] +
@@ -1054,6 +1062,11 @@ def evaluate(board: Board) -> int:
                 comps['mobility'] + comps['tempo'])
 
     score = (mg_score * phase + eg_score * (24 - phase)) // 24
+    
+    # # PHASE 6B: Contempt factor (adds 50cp from Black's perspective)
+    if board.side == -1:
+        score -= 50
+        
     return score
 
 def print_eval_breakdown(board: Board) -> None:
@@ -1868,7 +1881,7 @@ def quiescence(board: Board, alpha: int, beta: int) -> int:
     _nodes_searched += 1
     _init_zobrist(board)
 
-    stand_pat = evaluate(board)
+    stand_pat = evaluate(board, quiescence=True) * board.side
     if stand_pat >= beta:
         return beta
     if stand_pat > alpha:
@@ -1876,10 +1889,21 @@ def quiescence(board: Board, alpha: int, beta: int) -> int:
 
     # Generate captures only
     pseudo = generate_moves(board)
-    side   = board.side
-    for move in pseudo:
-        if move.captured == EMPTY and move.promotion == EMPTY:
-            continue   # skip quiet moves
+    captures = [m for m in pseudo if m.captured != EMPTY or m.promotion != EMPTY]
+    captures.sort(key=mvv_lva, reverse=True)
+    
+    side = board.side
+    for move in captures:
+        # Delta pruning
+        captured_val = 0
+        if move.captured != EMPTY:
+            captured_val = abs(PIECE_VALUES.get(move.captured, 0))
+        elif move.promotion != EMPTY:
+            captured_val = 900
+            
+        if stand_pat + captured_val + 200 < alpha:
+            continue
+
         make_move_v2(board, move)
         if is_in_check(board, side):
             unmake_move_v2(board, move)
@@ -1921,7 +1945,7 @@ def alphabeta(board: Board, depth: int, alpha: int, beta: int,
     if in_check:
         depth += 1
 
-    static_eval = evaluate(board)
+    static_eval = evaluate(board) * board.side
 
     # --- Null Move Pruning ---
     if depth >= 3 and allow_null and not in_check:
@@ -2057,6 +2081,8 @@ def iterative_deepening(board: Board, max_depth: int, tm: Optional['TimeManager'
             beta  = INF
 
         while True:
+            orig_alpha = alpha
+            orig_beta  = beta
             pseudo  = generate_moves(board)
             ordered = order_moves(pseudo, best_move, 0)
 
@@ -2085,10 +2111,10 @@ def iterative_deepening(board: Board, max_depth: int, tm: Optional['TimeManager'
                 break
 
             # Aspiration window bounds check
-            if score <= alpha and alpha > -INF:
+            if score <= orig_alpha and orig_alpha > -INF:
                 alpha = -INF
                 continue
-            elif score >= beta and beta < INF:
+            elif score >= orig_beta and orig_beta < INF:
                 beta = INF
                 continue
             

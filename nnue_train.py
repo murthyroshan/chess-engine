@@ -124,7 +124,8 @@ def generate_training_data(
     print(f"[DataGen] Generating {n_games} self-play games at depth {depth}...")
     print(f"[DataGen] Output: {output_file}")
 
-    mode = "w" if not os.path.exists(output_file) else "a"
+    # Use 'w' if file does not exist or is empty, so we write the header
+    mode = "w" if (not os.path.exists(output_file) or os.path.getsize(output_file) == 0) else "a"
     total_positions = 0
     t0 = time.time()
 
@@ -319,13 +320,17 @@ def train(
     results: List[float] = []
 
     with open(data_file, newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
+        reader = csv.reader(f)
         for row in reader:
+            if len(row) < 3:
+                continue
+            if row[0].strip().lower() == "fen":
+                continue
             try:
-                fens.append(row["fen"])
-                scores.append(float(row["score"]))
-                results.append(float(row["result"]))
-            except (KeyError, ValueError):
+                fens.append(row[0])
+                scores.append(float(row[1]))
+                results.append(float(row[2]))
+            except ValueError:
                 continue
 
     n_samples = len(fens)
