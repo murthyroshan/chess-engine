@@ -1,0 +1,67 @@
+# ──────────────────────────────────────────────
+# YourFish — .gitignore
+# ──────────────────────────────────────────────
+
+# Build document / private notes
+prompt.md
+
+# ── Python ────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+*.whl
+pip-wheel-metadata/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+.env
+
+# ── YourFish auto-generated files ─────────────
+# Neural network weights (can be large / regenerated)
+weights.npy
+piece_classifier.npy
+
+# Lens screen-capture config (machine-specific)
+lens_config.json
+
+# Lichess API token — NEVER commit secrets
+lichess_token.txt
+
+# Self-play training data (can be regenerated; potentially large)
+training_data.csv
+lichess_results.csv
+
+# CNN vision training dataset images
+vision_data/
+
+# ── Jupyter / IPython ─────────────────────────
+.ipynb_checkpoints/
+*.ipynb
+
+# ── IDE / Editor ──────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ── OS ────────────────────────────────────────
+desktop.ini
+.Spotlight-V100
+.Trashes
+
+# ── Logs & temp ───────────────────────────────
+*.log
+*.tmp
+*.bak

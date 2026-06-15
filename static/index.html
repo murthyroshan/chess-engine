@@ -1,0 +1,1844 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YourFish — Chess Engine</title>
+  <meta name="description" content="Play chess against YourFish, a pure-Python chess engine with minimax and alpha-beta pruning." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    /* ================================================================
+       DESIGN SYSTEM
+    ================================================================ */
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg:          #0d1117;
+      --bg2:         #161b22;
+      --bg3:         #21262d;
+      --border:      #30363d;
+      --border2:     #3d444d;
+
+      /* Board colours — classic Lichess palette */
+      --sq-light:    #f0d9b5;
+      --sq-dark:     #b58863;
+      --sq-selected-light: rgba(20,120,30,0.65);
+      --sq-selected-dark:  rgba(20,120,30,0.85);
+      --sq-lastmove-light: color-mix(in srgb,#f0d9b5 62%,#9bc700);
+      --sq-lastmove-dark:  color-mix(in srgb,#b58863 55%,#9bc700);
+      --sq-check:    radial-gradient(circle at 50%, rgba(255,36,36,0.95) 0%,rgba(190,0,0,0.55) 58%,transparent 100%);
+
+      /* UI */
+      --accent:      #58a6ff;
+      --green:       #3fb950;
+      --amber:       #d29922;
+      --red:         #f85149;
+      --text:        #e6edf3;
+      --text-muted:  #8b949e;
+      --text-subtle: #484f58;
+
+      --radius:      10px;
+
+      /* Square sizing strategy:
+         Prefer width-based sizing (generous).  
+         Only shrink if the full board+chrome won't fit vertically.
+         Chrome = header(56) + 2×bars(46px each) + labels(20) + gaps(32) + vpad(24) = 224px  */
+      --hdr:     56px;
+      --bar:     46px;
+      --chrome:  calc(var(--hdr) + 2*var(--bar) + 20px + 32px + 24px); /* ~224px */
+      --sq-w:    clamp(54px, 7.8vw, 74px);            /* width-driven (generous) */
+      --sq-h:    calc((100dvh - var(--chrome)) / 8);  /* height ceiling          */
+      --sq:      min(var(--sq-w), var(--sq-h));        /* take the smaller        */
+      --board-size: calc(var(--sq) * 8);
+
+      --trans:   all 0.18s cubic-bezier(0.25,0.46,0.45,0.94);
+    }
+
+    html, body {
+      height: 100dvh;
+      overflow: hidden;   /* no page scroll — everything is locked to the viewport */
+      font-family: 'Inter', system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    /* ================================================================
+       LAYOUT
+    ================================================================ */
+    .app {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      height: 100dvh;
+      overflow: hidden;
+    }
+
+    /* ---- Header ---- */
+    header {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 0 24px;
+      height: 56px;
+      background: var(--bg2);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 50;
+    }
+    .logo {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 17px;
+      font-weight: 700;
+      color: #fff;
+      letter-spacing: -0.02em;
+    }
+    .logo-fish {
+      font-size: 22px;
+      filter: drop-shadow(0 0 8px rgba(88,166,255,0.5));
+      animation: fishbob 3s ease-in-out infinite;
+    }
+    @keyframes fishbob {
+      0%,100% { transform: translateY(0) rotate(0deg); }
+      50%      { transform: translateY(-3px) rotate(3deg); }
+    }
+    .logo-sub {
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--text-muted);
+      padding-left: 2px;
+    }
+    .header-badge {
+      margin-left: auto;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .badge {
+      padding: 3px 10px;
+      border-radius: 20px;
+      font-size: 11px;
+      font-weight: 500;
+      background: var(--bg3);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
+    .badge.green { background: rgba(63,185,80,0.12); border-color: rgba(63,185,80,0.3); color: var(--green); }
+
+    /* ---- Main content ---- */
+    .content {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 24px;
+      padding: 12px 24px;        /* reduced vertical padding */
+      overflow: hidden;
+      height: 100%;
+    }
+
+    /* ================================================================
+       BOARD AREA
+    ================================================================ */
+    .board-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    /* Player bars — compact so they take as little vertical space as possible */
+    .player-bar {
+      width: calc(var(--board-size) + 24px);
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 6px 14px;
+      min-height: var(--bar);
+      background: var(--bg2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      transition: var(--trans);
+    }
+    .player-bar.active-turn {
+      border-color: rgba(88,166,255,0.4);
+      box-shadow: 0 0 0 1px rgba(88,166,255,0.15), 0 4px 16px rgba(0,0,0,0.3);
+    }
+    .avatar {
+      width: 36px; height: 36px;
+      border-radius: 50%;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 18px;
+      background: var(--bg3);
+      border: 1px solid var(--border2);
+      flex-shrink: 0;
+    }
+    .player-info { flex: 1; }
+    .player-name  { font-size: 14px; font-weight: 600; }
+    .player-label { font-size: 11px; color: var(--text-muted); margin-top: 1px; }
+    .player-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+
+    /* Thinking spinner */
+    .thinking-pill {
+      display: none;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 10px;
+      border-radius: 20px;
+      background: rgba(88,166,255,0.1);
+      border: 1px solid rgba(88,166,255,0.25);
+      font-size: 12px;
+      color: var(--accent);
+      font-weight: 500;
+    }
+    .thinking-pill.show { display: flex; }
+    .spin {
+      width: 12px; height: 12px;
+      border: 2px solid rgba(88,166,255,0.25);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* ---- Board shell ---- */
+    .board-shell {
+      display: flex;
+      gap: 6px;
+    }
+    .rank-labels, .file-labels {
+      display: flex;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-subtle);
+      user-select: none;
+    }
+    .rank-labels {
+      flex-direction: column;
+      justify-content: space-around;
+      width: 16px;
+      text-align: center;
+    }
+    .board-inner {
+      display: flex;
+      flex-direction: column;
+    }
+    .file-labels {
+      justify-content: space-around;
+      height: 16px;
+      padding-top: 4px;
+    }
+
+    /* ---- CHANGED: Eval Bar CSS ---- */
+    .eval-bar-wrapper {
+      width: 18px;
+      border-radius: 4px;
+      overflow: hidden;
+      background: #1a1a1a;
+      box-shadow: 0 0 0 2px #000;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+    }
+    .eval-bar-inner {
+      width: 100%;
+      height: 100%;
+      position: relative;
+    }
+    .eval-bar-white {
+      position: absolute;
+      bottom: 0;
+      left: 0;
+      width: 100%;
+      background: #f0d9b5;
+      height: 50%;
+      transition: height 0.4s ease;
+    }
+    .eval-divider {
+      position: absolute;
+      left: 0;
+      width: 100%;
+      height: 1px;
+      background: #fff;
+      bottom: 50%;
+      transition: bottom 0.4s ease;
+      z-index: 5;
+    }
+    .eval-label {
+      position: absolute;
+      width: 100%;
+      text-align: center;
+      font-size: 10px;
+      font-weight: bold;
+      pointer-events: none;
+      z-index: 10;
+    }
+    .black-label { top: 4px; color: #fff; }
+    .white-label { bottom: 4px; color: #000; }
+
+    /* ---- CHANGED: Toggle Switch CSS ---- */
+    .toggle-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin: 12px 0;
+      padding: 8px 0;
+      border-top: 1px solid var(--border);
+    }
+    .toggle-label {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 36px;
+      height: 20px;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute;
+      cursor: pointer;
+      top: 0; left: 0; right: 0; bottom: 0;
+      background-color: var(--bg3);
+      transition: .2s;
+      border-radius: 20px;
+    }
+    .slider:before {
+      position: absolute;
+      content: "";
+      height: 14px;
+      width: 14px;
+      left: 3px;
+      bottom: 3px;
+      background-color: white;
+      transition: .2s;
+      border-radius: 50%;
+    }
+    input:checked + .slider { background-color: var(--green); }
+    input:checked + .slider:before { transform: translateX(16px); }
+
+    /* ---- CHANGED: Graph Modal CSS ---- */
+    .graph-card {
+      background: #fff;
+      color: #000;
+      border-radius: 16px;
+      padding: 32px;
+      text-align: center;
+      max-width: 680px;
+      width: 90%;
+      box-shadow: 0 32px 100px rgba(0,0,0,0.8);
+      transform: scale(0.88) translateY(20px);
+      transition: transform 0.35s cubic-bezier(0.34,1.56,0.64,1);
+    }
+    #gameover.show .graph-card { transform: scale(1) translateY(0); }
+    #graph-container { width: 100%; overflow-x: auto; margin-top: 16px; margin-bottom: 24px; }
+    #graph-container svg { display: block; margin: 0 auto; }
+
+
+    /* ---- The board grid ---- */
+    #chess-board {
+      display: grid;
+      grid-template-columns: repeat(8, var(--sq));
+      grid-template-rows: repeat(8, var(--sq));
+      border-radius: 4px;
+      overflow: hidden;
+      box-shadow:
+        0 0 0 2px #000,
+        0 24px 64px rgba(0,0,0,0.7),
+        0 0 0 4px rgba(255,255,255,0.04);
+    }
+
+    /* ---- Squares ---- */
+    .sq {
+      width: var(--sq);
+      height: var(--sq);
+      display: flex; align-items: center; justify-content: center;
+      position: relative;
+      cursor: pointer;
+      user-select: none;
+      transition: filter 0.1s;
+    }
+    .sq.light { background: var(--sq-light); }
+    .sq.dark  { background: var(--sq-dark);  }
+
+    .sq.lm-from.light, .sq.lm-to.light { background: var(--sq-lastmove-light); }
+    .sq.lm-from.dark,  .sq.lm-to.dark  { background: var(--sq-lastmove-dark);  }
+
+    .sq.selected.light { background: var(--sq-selected-light); }
+    .sq.selected.dark  { background: var(--sq-selected-dark);  }
+
+    .sq.in-check { background: var(--sq-check) !important; }
+
+    /* ---- Pieces ---- */
+    .piece {
+      position: relative; z-index: 2;
+      font-size: calc(var(--sq) * 0.74);
+      line-height: 1;
+      display: flex; align-items: center; justify-content: center;
+      width: 100%; height: 100%;
+      transition: transform 0.12s ease;
+      cursor: grab;
+    }
+    .piece.white {
+      color: #fff;
+      filter:
+        drop-shadow(0 1px 0 #333)
+        drop-shadow(0 2px 4px rgba(0,0,0,0.6))
+        drop-shadow(0 0 1px rgba(0,0,0,0.9));
+    }
+    .piece.black {
+      color: #1a1208;
+      filter:
+        drop-shadow(0 1px 0 rgba(255,255,255,0.25))
+        drop-shadow(0 2px 4px rgba(0,0,0,0.4));
+    }
+    .sq:not(.no-hover):hover .piece { transform: scale(1.1) translateY(-2px); }
+    .sq.selected .piece             { transform: scale(1.08) translateY(-2px); }
+    .piece.dragging                 { opacity: 0.3; cursor: grabbing; }
+
+    /* ---- Legal move indicators ---- */
+    .move-dot {
+      position: absolute; z-index: 3;
+      width: 30%; height: 30%;
+      border-radius: 50%;
+      background: rgba(0,0,0,0.2);
+      pointer-events: none;
+      transform: scale(0);
+      transition: transform 0.15s cubic-bezier(0.34,1.56,0.64,1);
+    }
+    .capture-ring {
+      position: absolute; z-index: 3; inset: 0;
+      border-radius: 50%;
+      border: calc(var(--sq) * 0.1) solid rgba(0,0,0,0.2);
+      pointer-events: none;
+      transform: scale(0);
+      transition: transform 0.15s cubic-bezier(0.34,1.56,0.64,1);
+    }
+    .sq.legal .move-dot,
+    .sq.legal .capture-ring { transform: scale(1); }
+    .sq.legal:hover .move-dot    { transform: scale(1.25); }
+    .sq.legal:hover .capture-ring{ transform: scale(1.06); background: rgba(0,0,0,0.08); }
+
+    /* ---- Drag ghost ---- */
+    #drag-ghost {
+      position: fixed;
+      pointer-events: none;
+      z-index: 9999;
+      transform: translate(-50%, -55%) scale(1.18);
+      font-size: calc(var(--sq) * 0.82);
+      line-height: 1;
+      display: none;
+    }
+    #drag-ghost.white {
+      color: #fff;
+      filter: drop-shadow(0 4px 12px rgba(0,0,0,0.9)) drop-shadow(0 1px 0 #333);
+    }
+    #drag-ghost.black {
+      color: #1a1208;
+      filter: drop-shadow(0 4px 12px rgba(0,0,0,0.6)) drop-shadow(0 1px 0 rgba(255,255,255,0.2));
+    }
+
+    /* ================================================================
+       RIGHT PANEL
+    ================================================================ */
+    .panel {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      width: 260px;
+      min-width: 200px;
+      /* Use align-self to match the board column height exactly */
+      align-self: stretch;
+      overflow: hidden;
+    }
+
+    .card {
+      background: var(--bg2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+    .card-head {
+      padding: 10px 16px;
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: var(--text-muted);
+      background: var(--bg3);
+      border-bottom: 1px solid var(--border);
+    }
+    .card-body { padding: 16px; }
+
+    /* Status card */
+    .status-emoji {
+      font-size: 36px;
+      text-align: center;
+      margin-bottom: 10px;
+      line-height: 1;
+      filter: drop-shadow(0 2px 8px rgba(0,0,0,0.4));
+    }
+    .status-msg {
+      text-align: center;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 4px;
+    }
+    .status-sub {
+      text-align: center;
+      font-size: 12px;
+      color: var(--text-muted);
+      line-height: 1.4;
+      min-height: 18px;
+    }
+
+    /* Buttons */
+    .btn {
+      display: block;
+      width: 100%;
+      padding: 10px;
+      margin-top: 14px;
+      border-radius: 8px;
+      border: none;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: var(--trans);
+    }
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+    .btn-green {
+      background: var(--green);
+      color: #000;
+    }
+    .btn-green:hover {
+      background: #4ccc5c;
+      transform: translateY(-1px);
+      box-shadow: 0 6px 20px rgba(63,185,80,0.35);
+    }
+    .btn-green:active { transform: translateY(0); box-shadow: none; }
+    
+    .btn-red {
+      background: var(--red);
+      color: #fff;
+    }
+    .btn-red:hover {
+      background: #ff5555;
+      transform: translateY(-1px);
+      box-shadow: 0 6px 20px rgba(255,85,85,0.35);
+    }
+    .btn-red:active { transform: translateY(0); box-shadow: none; }
+    
+    .btn-gray {
+      background: var(--bg3);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-gray:hover {
+      background: var(--bg-hover);
+      transform: translateY(-1px);
+    }
+    .btn-gray:active { transform: translateY(0); box-shadow: none; }
+
+    /* Move history — takes all remaining panel space */
+    .history-scroll {
+      flex: 1;
+      min-height: 0;       /* REQUIRED: lets flex item shrink below content size */
+      overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: var(--border2) transparent;
+    }
+    /* History card must also be a flex column with min-height:0 */
+    .panel .card.history-card {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .history-empty {
+      padding: 20px 16px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 12px;
+      font-style: italic;
+    }
+    .move-row {
+      display: flex;
+      align-items: center;
+      padding: 4px 16px;
+      gap: 6px;
+      border-bottom: 1px solid rgba(48,54,61,0.4);
+      font-size: 13px;
+    }
+    .move-row:last-child { border-bottom: none; }
+    .move-num { font-size: 10px; color: var(--text-subtle); min-width: 22px; }
+    .move-cell {
+      flex: 1;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 12px;
+      color: var(--text-muted);
+      padding: 2px 6px;
+      border-radius: 4px;
+      white-space: nowrap;
+    }
+    .move-cell.latest {
+      color: var(--accent);
+      background: rgba(88,166,255,0.1);
+      font-weight: 500;
+    }
+
+    /* FEN */
+    .fen-box {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 10px;
+      color: var(--text-muted);
+      word-break: break-all;
+      line-height: 1.6;
+      background: var(--bg3);
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      cursor: text;
+      user-select: all;
+    }
+
+    /* ================================================================
+       PROMO MODAL
+    ================================================================ */
+    #promo-modal {
+      position: fixed; inset: 0; z-index: 200;
+      background: rgba(0,0,0,0.75);
+      backdrop-filter: blur(6px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+    }
+    #promo-modal.open { display: flex; }
+    .promo-box {
+      background: var(--bg2);
+      border: 1px solid var(--border2);
+      border-radius: 14px;
+      padding: 28px;
+      text-align: center;
+      box-shadow: 0 32px 80px rgba(0,0,0,0.8);
+      animation: popIn 0.2s ease;
+    }
+    @keyframes popIn {
+      from { transform: scale(0.85); opacity: 0; }
+      to   { transform: scale(1);    opacity: 1; }
+    }
+    .promo-box h3 { font-size: 15px; font-weight: 600; margin-bottom: 18px; color: var(--text); }
+    .promo-pieces {
+      display: flex; gap: 12px; justify-content: center;
+    }
+    .promo-piece {
+      width: 64px; height: 64px;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 42px;
+      border-radius: 10px;
+      background: var(--bg3);
+      border: 2px solid var(--border2);
+      cursor: pointer;
+      transition: var(--trans);
+    }
+    .promo-piece.white { color: #fff; filter: drop-shadow(0 2px 4px rgba(0,0,0,0.7)); }
+    .promo-piece.black { color: #1a1208; }
+    .promo-piece:hover {
+      border-color: var(--accent);
+      background: rgba(88,166,255,0.1);
+      transform: scale(1.12) translateY(-3px);
+      box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+    }
+    .promo-label { font-size: 10px; text-align: center; margin-top: 4px; color: var(--text-muted); font-weight: 500; }
+
+    /* ================================================================
+       GAME OVER OVERLAY
+    ================================================================ */
+    #gameover {
+      position: fixed; inset: 0; z-index: 100;
+      background: rgba(0,0,0,0.82);
+      backdrop-filter: blur(6px);
+      display: flex; align-items: center; justify-content: center;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.35s;
+    }
+    #gameover.show { opacity: 1; pointer-events: all; }
+
+
+    /* ================================================================
+       TOAST
+    ================================================================ */
+    #toast {
+      position: fixed;
+      bottom: 24px; left: 50%;
+      transform: translateX(-50%) translateY(70px);
+      padding: 10px 22px;
+      background: var(--bg3);
+      border: 1px solid var(--border2);
+      border-radius: 8px;
+      font-size: 13px;
+      color: var(--text);
+      z-index: 300;
+      transition: transform 0.28s cubic-bezier(0.34,1.56,0.64,1);
+      pointer-events: none;
+      white-space: nowrap;
+    }
+    #toast.show { transform: translateX(-50%) translateY(0); }
+    #toast.err  { border-color: var(--red); color: var(--red); }
+    #toast.ok   { border-color: var(--green); color: var(--green); }
+
+    /* ================================================================
+       COLOR PICKER MODAL
+    ================================================================ */
+    #color-modal {
+      position: fixed; inset: 0; z-index: 200;
+      background: rgba(0,0,0,0.78);
+      backdrop-filter: blur(8px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+    }
+    #color-modal.open { display: flex; }
+    .color-box {
+      background: var(--bg2);
+      border: 1px solid var(--border2);
+      border-radius: 16px;
+      padding: 36px 40px;
+      text-align: center;
+      box-shadow: 0 32px 80px rgba(0,0,0,0.8);
+      animation: popIn 0.22s ease;
+    }
+    .color-box h3 {
+      font-size: 16px;
+      font-weight: 700;
+      margin-bottom: 6px;
+      color: var(--text);
+    }
+    .color-box p {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-bottom: 28px;
+    }
+    .color-cards {
+      display: flex;
+      gap: 16px;
+      justify-content: center;
+    }
+    .color-card {
+      width: 108px;
+      padding: 20px 12px 16px;
+      border-radius: 12px;
+      background: var(--bg3);
+      border: 2px solid var(--border2);
+      cursor: pointer;
+      transition: var(--trans);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+    .color-card:hover {
+      border-color: var(--accent);
+      background: rgba(88,166,255,0.08);
+      transform: translateY(-4px);
+      box-shadow: 0 12px 32px rgba(0,0,0,0.5);
+    }
+    .color-card:active { transform: translateY(-2px); }
+    .color-card .cc-piece {
+      font-size: 48px;
+      line-height: 1;
+    }
+    .color-card.white-card .cc-piece {
+      color: #fff;
+      filter: drop-shadow(0 2px 6px rgba(0,0,0,0.8)) drop-shadow(0 1px 0 #333);
+    }
+    .color-card.black-card .cc-piece {
+      color: #1a1208;
+      filter: drop-shadow(0 2px 4px rgba(0,0,0,0.4));
+    }
+    .color-card.random-card .cc-piece { font-size: 42px; }
+    .cc-label {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .cc-sub {
+      font-size: 10px;
+      color: var(--text-muted);
+      text-align: center;
+      line-height: 1.4;
+    }
+
+    @media (max-width: 820px) {
+      /* On narrow screens, let the page scroll (stack board + panel) */
+      html, body, .app { overflow: visible; height: auto; }
+      .content {
+        flex-direction: column;
+        align-items: center;
+        overflow: visible;
+        height: auto;
+        padding: 16px;
+      }
+      .panel {
+        width: 100%;
+        max-height: none;
+      }
+      :root {
+        --sq: clamp(40px, calc((100vw - 56px) / 8), 56px);
+      }
+    }
+  </style>
+</head>
+<body>
+<div class="app">
+
+  <!-- ===================== HEADER ===================== -->
+  <header>
+    <div class="logo">
+      <span class="logo-fish">🐟</span>
+      YourFish
+      <span class="logo-sub">Chess Engine</span>
+    </div>
+    <div class="header-badge">
+      <span class="badge">Pure Python</span>
+      <span class="badge green" id="depth-badge">Depth 3</span>
+    </div>
+  </header>
+
+  <!-- ===================== MAIN ===================== -->
+  <div class="content">
+
+    <!-- BOARD COLUMN -->
+    <div class="board-col">
+
+      <!-- Engine bar (top) -->
+      <div class="player-bar" id="bar-engine">
+        <div class="avatar">🤖</div>
+        <div class="player-info">
+          <div class="player-name">YourFish</div>
+          <div class="player-label">Black · AI Engine</div>
+        </div>
+        <div class="player-right">
+          <div class="thinking-pill" id="thinking-pill">
+            <div class="spin"></div>
+            Thinking…
+          </div>
+        </div>
+      </div>
+
+      <!-- Board -->
+      <div class="board-shell">
+        <div class="rank-labels" id="rank-labels"></div>
+        
+        <!-- CHANGED: Eval Bar -->
+        <div class="eval-bar-wrapper" id="eval-bar-wrapper">
+          <div class="eval-bar-inner">
+            <div class="eval-bar-black" id="eval-bar-black"></div>
+            <div class="eval-bar-white" id="eval-bar-white"></div>
+            <div class="eval-label black-label" id="eval-label-b"></div>
+            <div class="eval-label white-label" id="eval-label-w"></div>
+            <div class="eval-divider" id="eval-divider"></div>
+          </div>
+        </div>
+
+        <div class="board-inner">
+          <div id="chess-board"></div>
+          <div class="file-labels" id="file-labels"></div>
+        </div>
+      </div>
+
+      <!-- Human bar (bottom) -->
+      <div class="player-bar" id="bar-human">
+        <div class="avatar">👤</div>
+        <div class="player-info">
+          <div class="player-name">You</div>
+          <div class="player-label">White · Human</div>
+        </div>
+      </div>
+
+    </div><!-- /board-col -->
+
+    <!-- RIGHT PANEL -->
+    <div class="panel">
+
+      <!-- Status -->
+      <div class="card" style="flex-shrink:0">
+        <div class="card-head">Game Status</div>
+        <div class="card-body">
+          <div class="status-emoji" id="st-emoji">♙</div>
+          <div class="status-msg"  id="st-msg">White to move</div>
+          <div class="status-sub"  id="st-sub">Click or drag a piece to start</div>
+          
+          <!-- CHANGED: Eval Bar Toggle -->
+          <div class="toggle-row">
+            <span class="toggle-label">Eval bar</span>
+            <label class="switch">
+              <input type="checkbox" id="eval-toggle" checked onchange="toggleEvalBar()">
+              <span class="slider round"></span>
+            </label>
+          </div>
+
+          <button class="btn btn-green" id="new-btn" onclick="openColorPicker()">⟳ New Game</button>
+          <div style="display:flex; gap:8px; margin-top:8px;">
+            <button class="btn btn-red" id="resign-btn" onclick="resignGame()" style="flex:1;">🏳️ Resign</button>
+            <button class="btn btn-gray" id="draw-btn" onclick="offerDraw()" style="flex:1;">🤝 Draw</button>
+            <button class="btn btn-gray" id="eval-btn" onclick="getEval()" style="flex:1;">📈 Eval</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Move history -->
+      <div class="card history-card">
+        <div class="card-head">Move History</div>
+        <div class="history-scroll" id="history-scroll">
+          <div class="history-empty" id="history-empty">No moves yet</div>
+        </div>
+      </div>
+
+      <!-- FEN -->
+      <div class="card" style="flex-shrink:0">
+        <div class="card-head">Position · FEN</div>
+        <div class="card-body" style="padding:12px">
+          <div class="fen-box" id="fen-box" title="Click to select FEN">–</div>
+        </div>
+      </div>
+
+    </div><!-- /panel -->
+
+  </div><!-- /content -->
+</div><!-- /app -->
+
+<!-- ===================== PROMOTION MODAL ===================== -->
+<div id="promo-modal">
+  <div class="promo-box">
+    <h3>Promote pawn to…</h3>
+    <div class="promo-pieces" id="promo-pieces"></div>
+  </div>
+</div>
+
+<!-- ===================== GAME OVER ===================== -->
+<!-- CHANGED: Replaced simple game over modal with graph overlay -->
+<div id="gameover">
+  <div class="graph-card">
+    <div id="go-title" style="font-size: 22px; font-weight: bold; margin-bottom: 4px;">Game Over</div>
+    <div id="go-sub" style="font-size: 14px; color: #666;">Game evaluation history</div>
+    <div id="graph-container"></div>
+    <div style="display:flex; gap:8px;">
+      <button class="btn btn-green" onclick="closeGraphAndPlayAgain()" style="flex:1;">⟳ Play Again</button>
+      <button class="btn btn-gray" onclick="closeGraphOnly()" style="flex:1; border: 1px solid #ddd; background: #fafafa; color: #333;">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== COLOR PICKER MODAL ===================== -->
+<div id="color-modal">
+  <div class="color-box">
+    <h3>Choose Your Side</h3>
+    <p>Will you play White, Black, or Random?</p>
+    <div class="color-cards">
+      <div class="color-card white-card" onclick="startNewGame('white')">
+        <div class="cc-piece">♙</div>
+        <div class="cc-label">White</div>
+        <div class="cc-sub">Moves first</div>
+      </div>
+      <div class="color-card random-card" onclick="startNewGame('random')">
+        <div class="cc-piece">🎲</div>
+        <div class="cc-label">Random</div>
+        <div class="cc-sub">A surprise</div>
+      </div>
+      <div class="color-card black-card" onclick="startNewGame('black')">
+        <div class="cc-piece">♟</div>
+        <div class="cc-label">Black</div>
+        <div class="cc-sub">Moves second</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== TOAST ===================== -->
+<div id="toast"></div>
+
+<!-- ===================== DRAG GHOST ===================== -->
+<div id="drag-ghost"></div>
+
+<!-- ===================== SCRIPT ===================== -->
+<script>
+// ============================================================
+// Constants
+// ============================================================
+const FILES = 'abcdefgh';
+const RANKS = '87654321';
+
+const UNICODE = {
+  K:'♔', Q:'♕', R:'♖', B:'♗', N:'♘', P:'♙',
+  k:'♚', q:'♛', r:'♜', b:'♝', n:'♞', p:'♟',
+};
+
+// ============================================================
+// State
+// ============================================================
+let G = null;       // latest server state
+let selSq = null;   // selected square name ("e2")
+let legalTo = [];   // legal to-squares for selSq (base, no promo suffix)
+let busy = false;   // waiting for server response
+let dragFrom = null;
+
+const ghost = document.getElementById('drag-ghost');
+
+// ============================================================
+// Build board DOM (once)
+// ============================================================
+function buildBoard() {
+  const board = document.getElementById('chess-board');
+  const rl    = document.getElementById('rank-labels');
+  const fl    = document.getElementById('file-labels');
+  board.innerHTML = rl.innerHTML = fl.innerHTML = '';
+
+  const humanSide = G?.human_side || 1;
+  const isFlipped = humanSide === -1;
+
+  // Render labels
+  const ranks = isFlipped ? Array.from(RANKS).reverse() : Array.from(RANKS);
+  const files = isFlipped ? Array.from(FILES).reverse() : Array.from(FILES);
+
+  for (const r of ranks) {
+    const d = document.createElement('div');
+    d.textContent = r;
+    rl.appendChild(d);
+  }
+  for (const f of files) {
+    const d = document.createElement('div');
+    d.textContent = f;
+    fl.appendChild(d);
+  }
+
+  // Render squares
+  for (let r_idx = 0; r_idx < 8; r_idx++) {
+    for (let f_idx = 0; f_idx < 8; f_idx++) {
+      // If flipped, start from row 7 (rank 1) and col 7 (file h)
+      const row = isFlipped ? 7 - r_idx : r_idx;
+      const col = isFlipped ? 7 - f_idx : f_idx;
+
+      const rank = 8 - row;
+      const name = FILES[col] + rank;
+      const isLt = (row + col) % 2 === 0;
+
+      const sq = document.createElement('div');
+      sq.className = 'sq ' + (isLt ? 'light' : 'dark');
+      sq.id = 's' + name;
+      sq.dataset.sq = name;
+
+      sq.addEventListener('click',    () => onSqClick(name));
+      sq.addEventListener('dragover', e  => e.preventDefault());
+      sq.addEventListener('drop',     e  => { e.preventDefault(); onDrop(name); });
+
+      board.appendChild(sq);
+    }
+  }
+}
+
+// ============================================================
+// Render
+// ============================================================
+function render(st) {
+  G = st;
+  renderBoard(st);
+  renderStatus(st);
+  renderHistory(st);
+  document.getElementById('fen-box').textContent = st.fen;
+
+  // Ensure board is rebuilt if flip state changed
+  const currentFlip = document.getElementById('chess-board').firstChild?.dataset?.sq === 'h1';
+  const shouldFlip  = st.human_side === -1;
+  if (currentFlip !== shouldFlip) {
+    buildBoard();
+  }
+
+  // Update Player Labels
+  const hSide = st.human_side === 1;
+  document.querySelector('#bar-human .player-label').innerHTML = 
+    (hSide ? 'White' : 'Black') + ' &middot; Human';
+  document.querySelector('#bar-engine .player-label').innerHTML = 
+    (hSide ? 'Black' : 'White') + ' &middot; AI Engine';
+
+  // Active-turn glow on player bars
+  const humanTurn  = (st.side === st.human_side && st.status !== 'over' && !busy);
+  const engineTurn = (st.side !== st.human_side && st.status !== 'over') || busy;
+  document.getElementById('bar-human') .classList.toggle('active-turn', humanTurn);
+  document.getElementById('bar-engine').classList.toggle('active-turn', engineTurn);
+  document.getElementById('thinking-pill').classList.toggle('show', busy);
+
+  // Disable buttons if game is over
+  document.getElementById('resign-btn').disabled = (st.status === 'over');
+  document.getElementById('draw-btn').disabled = (st.status === 'over');
+  
+  // CHANGED: Update Eval Bar
+  updateEvalBar(st);
+
+  if (st.status === 'over') {
+    clearTimeout(gameOverTimeout);
+    gameOverTimeout = setTimeout(() => {
+      showGraphOverlay(st.result);
+    }, 800);
+  }
+}
+
+function renderBoard(st) {
+  const brd  = st.board;
+  const lmf  = st.last_move?.from;
+  const lmt  = st.last_move?.to;
+
+  for (let row = 0; row < 8; row++) {
+    for (let col = 0; col < 8; col++) {
+      const rank = 8 - row;
+      const name = FILES[col] + rank;
+      const el   = document.getElementById('s' + name);
+      if (!el) continue;
+
+      // Reset classes (keep light/dark)
+      el.classList.remove('lm-from','lm-to','selected','legal','in-check','no-hover');
+      el.innerHTML = '';
+
+      if (name === lmf) el.classList.add('lm-from');
+      if (name === lmt) el.classList.add('lm-to');
+      if (name === selSq) el.classList.add('selected');
+      if (st.in_check && st.king_sq === name) el.classList.add('in-check');
+
+      const isLegalTarget = legalTo.includes(name);
+      if (isLegalTarget) {
+        el.classList.add('legal');
+        const sym = brd[row][col];
+        if (sym && sym !== '.') {
+          const ring = document.createElement('div');
+          ring.className = 'capture-ring';
+          el.appendChild(ring);
+        } else {
+          const dot = document.createElement('div');
+          dot.className = 'move-dot';
+          el.appendChild(dot);
+        }
+      }
+
+      const sym = brd[row][col];
+      if (sym && sym !== '.') {
+        const isWhite = sym === sym.toUpperCase();
+        const p = document.createElement('div');
+        p.className = 'piece ' + (isWhite ? 'white' : 'black');
+        p.textContent = UNICODE[sym] || sym;
+        p.draggable = true;
+        p.addEventListener('dragstart', e => onDragStart(e, name, sym, isWhite));
+        p.addEventListener('dragend',   () => onDragEnd());
+        el.appendChild(p);
+      }
+    }
+  }
+}
+
+function renderStatus(st) {
+  const emoji = document.getElementById('st-emoji');
+  const msg   = document.getElementById('st-msg');
+  const sub   = document.getElementById('st-sub');
+
+  if (busy) {
+    emoji.textContent = '🤔';
+    msg.textContent   = 'Engine is thinking…';
+    sub.textContent   = 'Alpha-beta minimax, depth 3';
+    return;
+  }
+  if (st.status === 'over') {
+    const r = st.result || '';
+    if (r.includes('White wins')) { emoji.textContent='🏆'; msg.textContent='White won!'; }
+    else if (r.includes('Black wins')) { emoji.textContent='🏆'; msg.textContent='Black won!'; }
+    else { emoji.textContent='🤝'; msg.textContent="It's a draw!"; }
+    sub.textContent = r;
+    return;
+  }
+  if (st.side === st.human_side) {
+    emoji.textContent = st.human_side === 1 ? '♙' : '♟';
+    msg.textContent   = `Your turn (${st.human_side === 1 ? 'White' : 'Black'})`;
+    sub.textContent   = st.in_check ? '⚠️ You are in check!' : 'Click or drag a piece';
+  } else {
+    emoji.textContent = '🤖';
+    msg.textContent   = `Engine (${st.human_side === 1 ? 'Black' : 'White'}) to move`;
+    sub.textContent   = '';
+  }
+}
+
+function renderHistory(st) {
+  const scroll = document.getElementById('history-scroll');
+  const empty  = document.getElementById('history-empty');
+  const hist   = st.history || [];
+
+  // Remove old rows
+  scroll.querySelectorAll('.move-row').forEach(r => r.remove());
+
+  if (!hist.length) { empty.style.display = ''; return; }
+  empty.style.display = 'none';
+
+  for (let i = 0; i < hist.length; i += 2) {
+    const row = document.createElement('div');
+    row.className = 'move-row';
+
+    const num = document.createElement('span');
+    num.className = 'move-num';
+    num.textContent = (i/2 + 1) + '.';
+    row.appendChild(num);
+
+    const wc = document.createElement('span');
+    wc.className = 'move-cell' + (i === hist.length-1 ? ' latest' : '');
+    wc.textContent = hist[i];
+    row.appendChild(wc);
+
+    if (hist[i+1] !== undefined) {
+      const bc = document.createElement('span');
+      bc.className = 'move-cell' + (i+1 === hist.length-1 ? ' latest' : '');
+      bc.textContent = hist[i+1];
+      row.appendChild(bc);
+    }
+
+    scroll.appendChild(row);
+  }
+  scroll.scrollTop = scroll.scrollHeight;
+}
+
+// ============================================================
+// Interaction
+// ============================================================
+function getPiece(name) {
+  if (!G) return null;
+  const col = FILES.indexOf(name[0]);
+  const row = 8 - parseInt(name[1]);
+  return G.board[row]?.[col];
+}
+
+function onSqClick(name) {
+  if (!G || busy || G.status === 'over' || G.side !== G.human_side) return;
+
+  // Move if this is a legal target
+  if (selSq && legalTo.includes(name)) {
+    attemptMove(selSq, name);
+    return;
+  }
+
+  // Select a human piece (White if human_side=1, Black if human_side=-1)
+  const sym = getPiece(name);
+  if (sym && sym !== '.') {
+    const isWhitePiece = sym === sym.toUpperCase();
+    if ((G.human_side === 1 && isWhitePiece) || (G.human_side === -1 && !isWhitePiece)) {
+      selSq   = name;
+      legalTo = computeLegalTo(name);
+      renderBoard(G);
+      return;
+    }
+  }
+
+  // Deselect
+  selSq  = null;
+  legalTo = [];
+  renderBoard(G);
+}
+
+function computeLegalTo(fromSq) {
+  const map = G?.legal_moves || {};
+  const list = map[fromSq] || [];
+  // Strip promotion suffix, de-duplicate
+  return [...new Set(list.map(t => t.slice(0, 2)))];
+}
+
+function attemptMove(from, to) {
+  const sym = getPiece(from);
+  // Check for pawn promotion (rank 8 for White pawn, rank 1 for Black pawn)
+  if ((sym === 'P' && to[1] === '8') || (sym === 'p' && to[1] === '1')) {
+    const isWhitePromo = sym === 'P';
+    openPromoModal(from, to, isWhitePromo);
+    return;
+  }
+  sendMove(from, to, '');
+}
+
+async function sendMove(from, to, promo) {
+  selSq  = null;
+  legalTo = [];
+  busy = true;
+  renderStatus(G);
+  renderBoard(G);
+
+  // Update player bar immediately
+  document.getElementById('bar-engine').classList.add('active-turn');
+  document.getElementById('bar-human').classList.remove('active-turn');
+  document.getElementById('thinking-pill').classList.add('show');
+
+  try {
+    const res  = await fetch('/api/move', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from, to, promotion: promo }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      toast(data.error || 'Illegal move', 'err');
+      busy = false;
+    } else {
+      render(data);
+      busy = false;
+      checkEngineTurn();
+    }
+  } catch {
+    toast('Connection error — is the server running?', 'err');
+    busy = false;
+  }
+}
+
+async function checkEngineTurn() {
+  if (!G || G.status === 'over' || G.side === G.human_side) return;
+  
+  busy = true;
+  renderStatus(G);
+  document.getElementById('bar-engine').classList.add('active-turn');
+  document.getElementById('bar-human').classList.remove('active-turn');
+  document.getElementById('thinking-pill').classList.add('show');
+  
+  try {
+    const res = await fetch('/api/engine_move', { method: 'POST' });
+    const data = await res.json();
+    if (res.ok) {
+      render(data);
+      if (data.engine_move && data.status !== 'over') {
+        toast('Engine played ' + data.engine_move, 'ok');
+      }
+    } else {
+      toast(data.error || 'Engine move failed', 'err');
+    }
+  } catch {
+    toast('Connection error getting engine move', 'err');
+  } finally {
+    busy = false;
+    document.getElementById('thinking-pill').classList.remove('show');
+    if (G) renderStatus(G);
+  }
+}
+
+function openColorPicker() {
+  document.getElementById('color-modal').classList.add('open');
+}
+
+async function startNewGame(color) {
+  document.getElementById('color-modal').classList.remove('open');
+  hideGameOver();
+  selSq  = null;
+  legalTo = [];
+  busy  = false;
+  ghost.style.display = 'none';
+  document.getElementById('thinking-pill').classList.remove('show');
+  
+  try {
+    const res  = await fetch('/api/new', { 
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ color })
+    });
+    const data = await res.json();
+    render(data);
+    const playedCol = data.human_side === 1 ? 'White' : 'Black';
+    toast(`New game started. You are playing ${playedCol}`, 'ok');
+    
+    checkEngineTurn();
+  } catch {
+    toast('Could not start new game', 'err');
+  }
+}
+
+async function resignGame() {
+  if (!G || G.status === 'over') return;
+  if (busy) {
+    toast('Cannot resign while the engine is thinking!', 'err');
+    return;
+  }
+  try {
+    const res = await fetch('/api/resign', { method: 'POST' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    render(data);
+  } catch (err) {
+    console.error(err);
+    toast('Could not resign', 'err');
+  }
+}
+
+async function offerDraw() {
+  if (!G || G.status === 'over') return;
+  if (busy) {
+    toast('Cannot offer draw while the engine is thinking!', 'err');
+    return;
+  }
+  // Let's assume the engine always accepts a draw for simplicity
+  try {
+    const res = await fetch('/api/draw', { method: 'POST' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    render(data);
+  } catch (err) {
+    console.error(err);
+    toast('Could not offer draw', 'err');
+  }
+}
+
+async function getEval() {
+  if (!G || busy) return;
+  try {
+    const res = await fetch('/api/eval', { method: 'GET' });
+    const data = await res.json();
+    if (res.ok) {
+      toast(`Evaluation: ${data.eval} centipawns`, 'ok');
+    } else {
+      toast('Failed to get eval', 'err');
+    }
+  } catch {
+    toast('Could not fetch evaluation', 'err');
+  }
+}
+
+// ============================================================
+// Drag & Drop
+// ============================================================
+function onDragStart(e, name, sym, isWhite) {
+  if (!G || G.side !== G.human_side || busy || G.status === 'over') { e.preventDefault(); return; }
+  
+  // Only allow dragging human's pieces
+  const isHumanPiece = (G.human_side === 1 && isWhite) || (G.human_side === -1 && !isWhite);
+  if (!isHumanPiece) { e.preventDefault(); return; }
+
+  dragFrom = name;
+  selSq    = name;
+  legalTo  = computeLegalTo(name);
+
+  ghost.textContent = UNICODE[sym] || sym;
+  ghost.className   = 'piece ' + (isWhite ? 'white' : 'black');
+  ghost.style.display = 'block';
+
+  // Hide native ghost
+  const blankImg = new Image();
+  blankImg.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAEALAAAAAABAAEAAAICRAEAOw==';
+  e.dataTransfer.setDragImage(blankImg, 0, 0);
+
+  // Add dragging class with small delay
+  requestAnimationFrame(() => {
+    const pieceEl = document.querySelector('#s' + name + ' .piece');
+    if (pieceEl) pieceEl.classList.add('dragging');
+  });
+
+  renderBoard(G);
+}
+
+document.addEventListener('dragover', e => {
+  if (dragFrom) {
+    ghost.style.left = e.clientX + 'px';
+    ghost.style.top  = e.clientY + 'px';
+  }
+});
+
+function onDragEnd() {
+  ghost.style.display = 'none';
+  dragFrom = null;
+  document.querySelectorAll('.piece.dragging').forEach(el => el.classList.remove('dragging'));
+}
+
+function onDrop(toSq) {
+  const from = dragFrom;
+  dragFrom = null;
+  ghost.style.display = 'none';
+
+  if (!from) return;
+  if (!legalTo.includes(toSq)) {
+    selSq = null; legalTo = [];
+    if (G) renderBoard(G);
+    return;
+  }
+  attemptMove(from, toSq);
+}
+
+// ============================================================
+// Promotion Modal
+// ============================================================
+const PROMO_PIECES_W = [
+  { sym: 'Q', unicode: '♕', label: 'Queen'  },
+  { sym: 'R', unicode: '♖', label: 'Rook'   },
+  { sym: 'B', unicode: '♗', label: 'Bishop' },
+  { sym: 'N', unicode: '♘', label: 'Knight' },
+];
+const PROMO_PIECES_B = [
+  { sym: 'q', unicode: '♛', label: 'Queen'  },
+  { sym: 'r', unicode: '♜', label: 'Rook'   },
+  { sym: 'b', unicode: '♝', label: 'Bishop' },
+  { sym: 'n', unicode: '♞', label: 'Knight' },
+];
+
+function openPromoModal(from, to, isWhite) {
+  const modal    = document.getElementById('promo-modal');
+  const container = document.getElementById('promo-pieces');
+  container.innerHTML = '';
+
+  const pieces = isWhite ? PROMO_PIECES_W : PROMO_PIECES_B;
+  for (const p of pieces) {
+    const wrap = document.createElement('div');
+    wrap.style.textAlign = 'center';
+
+    const btn = document.createElement('div');
+    btn.className = 'promo-piece ' + (isWhite ? 'white' : 'black');
+    btn.textContent = p.unicode;
+    btn.onclick = () => {
+      modal.classList.remove('open');
+      sendMove(from, to, p.sym.toLowerCase());
+    };
+
+    const lbl = document.createElement('div');
+    lbl.className = 'promo-label';
+    lbl.textContent = p.label;
+
+    wrap.appendChild(btn);
+    wrap.appendChild(lbl);
+    container.appendChild(wrap);
+  }
+  modal.classList.add('open');
+}
+
+// Close promo modal on backdrop click
+document.getElementById('promo-modal').addEventListener('click', function(e) {
+  if (e.target === this) this.classList.remove('open');
+});
+
+// ============================================================
+// CHANGED: Eval Bar Logic
+// ============================================================
+function updateEvalBar(st) {
+  if (st.status === 'over') {
+    let winPct = 50;
+    if (st.result && st.result.includes('White wins')) winPct = 100;
+    else if (st.result && st.result.includes('Black wins')) winPct = 0;
+    
+    document.getElementById('eval-bar-white').style.height = winPct + '%';
+    document.getElementById('eval-divider').style.bottom = winPct + '%';
+    document.getElementById('eval-label-w').textContent = '';
+    document.getElementById('eval-label-b').textContent = '';
+    return;
+  }
+  
+  let cp = st.current_eval || 0;
+  // Cap cp at +/- 1000 before formula
+  if (cp > 1000) cp = 1000;
+  if (cp < -1000) cp = -1000;
+  
+  // Lichess sigmoid formula
+  let winPct = 50 + 50 * (2 / (1 + Math.exp(-0.004 * cp)) - 1);
+  
+  document.getElementById('eval-bar-white').style.height = winPct + '%';
+  document.getElementById('eval-divider').style.bottom = winPct + '%';
+  
+  const wLabel = document.getElementById('eval-label-w');
+  const bLabel = document.getElementById('eval-label-b');
+  
+  if (winPct >= 5 && winPct < 100) wLabel.textContent = Math.round(winPct) + '%';
+  else wLabel.textContent = '';
+  
+  if ((100 - winPct) >= 5 && winPct > 0) bLabel.textContent = Math.round(100 - winPct) + '%';
+  else bLabel.textContent = '';
+}
+
+function toggleEvalBar() {
+  const isChecked = document.getElementById('eval-toggle').checked;
+  const wrapper = document.getElementById('eval-bar-wrapper');
+  if (isChecked) wrapper.style.display = 'flex';
+  else wrapper.style.display = 'none';
+  localStorage.setItem('evalBarEnabled', isChecked ? 'true' : 'false');
+}
+
+function loadEvalBarPreference() {
+  const pref = localStorage.getItem('evalBarEnabled');
+  const isChecked = (pref !== 'false');
+  document.getElementById('eval-toggle').checked = isChecked;
+  toggleEvalBar();
+}
+
+// ============================================================
+// CHANGED: Game Over Overlay & SVG Graph
+// ============================================================
+let gameOverTimeout = null;
+
+async function showGraphOverlay(result) {
+  const ov = document.getElementById('gameover');
+  const title = document.getElementById('go-title');
+  title.textContent = result || 'Game Over';
+  
+  ov.classList.add('show');
+  
+  try {
+    const res = await fetch('/api/eval_history');
+    const history = await res.json();
+    drawGraph(history);
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+function closeGraphOnly() {
+  document.getElementById('gameover').classList.remove('show');
+}
+function closeGraphAndPlayAgain() {
+  closeGraphOnly();
+  openColorPicker();
+}
+
+function drawGraph(history) {
+  const container = document.getElementById('graph-container');
+  container.innerHTML = '';
+  if (!history || history.length === 0) return;
+  
+  const width = 580;
+  const height = 220;
+  const padding = 40;
+  const plotW = width - padding * 2;
+  const plotH = height - padding * 2;
+  const total = history.length;
+  
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("width", width);
+  svg.setAttribute("height", height);
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  
+  function mapX(i) {
+    if (total <= 1) return padding + plotW / 2;
+    return padding + (i / (total - 1)) * plotW;
+  }
+  
+  function mapY(cp) {
+    let clamped = cp;
+    if (clamped > 800) clamped = 800;
+    if (clamped < -800) clamped = -800;
+    return padding + (plotH / 2) - (clamped / 800) * (plotH / 2);
+  }
+  
+  const zeroY = mapY(0);
+  
+  // Gridlines
+  const yVals = [-600, -400, -200, 0, 200, 400, 600];
+  yVals.forEach(v => {
+    const y = mapY(v);
+    const line = document.createElementNS(ns, "line");
+    line.setAttribute("x1", padding);
+    line.setAttribute("y1", y);
+    line.setAttribute("x2", padding + plotW);
+    line.setAttribute("y2", y);
+    if (v === 0) {
+      line.setAttribute("stroke", "#888");
+      line.setAttribute("stroke-width", "1");
+    } else {
+      line.setAttribute("stroke", "#ccc");
+      line.setAttribute("stroke-width", "0.5");
+      line.setAttribute("stroke-dasharray", "4,4");
+    }
+    svg.appendChild(line);
+    
+    const label = document.createElementNS(ns, "text");
+    label.setAttribute("x", padding - 8);
+    label.setAttribute("y", y + 4);
+    label.setAttribute("font-size", "11px");
+    label.setAttribute("fill", "#666");
+    label.setAttribute("text-anchor", "end");
+    label.textContent = v === 0 ? "0" : (v > 0 ? `+${v/100}` : `${v/100}`);
+    svg.appendChild(label);
+  });
+  
+  // X axis
+  const xAxis = document.createElementNS(ns, "line");
+  xAxis.setAttribute("x1", padding);
+  xAxis.setAttribute("y1", padding + plotH);
+  xAxis.setAttribute("x2", padding + plotW);
+  xAxis.setAttribute("y2", padding + plotH);
+  xAxis.setAttribute("stroke", "#888");
+  xAxis.setAttribute("stroke-width", "1");
+  svg.appendChild(xAxis);
+  
+  // X labels
+  for (let i = 0; i < total; i += 5) {
+    const mn = history[i].move_number;
+    const x = mapX(i);
+    const label = document.createElementNS(ns, "text");
+    label.setAttribute("x", x);
+    label.setAttribute("y", padding + plotH + 16);
+    label.setAttribute("font-size", "11px");
+    label.setAttribute("fill", "#666");
+    label.setAttribute("text-anchor", "middle");
+    label.textContent = mn;
+    svg.appendChild(label);
+  }
+  
+  let pts = history.map((h, i) => `${mapX(i)},${mapY(h.cp)}`).join(" ");
+  
+  // Polygons
+  const polyTop = document.createElementNS(ns, "polygon");
+  polyTop.setAttribute("points", `${mapX(0)},${zeroY} ${pts} ${mapX(total-1)},${zeroY}`);
+  polyTop.setAttribute("fill", "rgba(240,217,181,0.5)");
+  polyTop.setAttribute("clip-path", "url(#clipTop)");
+  
+  const polyBot = document.createElementNS(ns, "polygon");
+  polyBot.setAttribute("points", `${mapX(0)},${zeroY} ${pts} ${mapX(total-1)},${zeroY}`);
+  polyBot.setAttribute("fill", "rgba(30,30,30,0.4)");
+  polyBot.setAttribute("clip-path", "url(#clipBot)");
+  
+  const defs = document.createElementNS(ns, "defs");
+  const clipTop = document.createElementNS(ns, "clipPath");
+  clipTop.setAttribute("id", "clipTop");
+  const rectTop = document.createElementNS(ns, "rect");
+  rectTop.setAttribute("x", padding);
+  rectTop.setAttribute("y", padding);
+  rectTop.setAttribute("width", plotW);
+  rectTop.setAttribute("height", plotH/2);
+  clipTop.appendChild(rectTop);
+  
+  const clipBot = document.createElementNS(ns, "clipPath");
+  clipBot.setAttribute("id", "clipBot");
+  const rectBot = document.createElementNS(ns, "rect");
+  rectBot.setAttribute("x", padding);
+  rectBot.setAttribute("y", zeroY);
+  rectBot.setAttribute("width", plotW);
+  rectBot.setAttribute("height", plotH/2);
+  clipBot.appendChild(rectBot);
+  
+  defs.appendChild(clipTop);
+  defs.appendChild(clipBot);
+  svg.appendChild(defs);
+  svg.appendChild(polyTop);
+  svg.appendChild(polyBot);
+  
+  // Line
+  const polyline = document.createElementNS(ns, "polyline");
+  polyline.setAttribute("points", pts);
+  polyline.setAttribute("fill", "none");
+  polyline.setAttribute("stroke", "#E6A817");
+  polyline.setAttribute("stroke-width", "2");
+  polyline.setAttribute("stroke-linejoin", "round");
+  polyline.setAttribute("stroke-linecap", "round");
+  svg.appendChild(polyline);
+  
+  // Data points
+  for (let i = 0; i < total; i++) {
+    const h = history[i];
+    const x = mapX(i);
+    const y = mapY(h.cp);
+    
+    let isBlunder = false;
+    if (i > 0) {
+      const diff = h.cp - history[i-1].cp;
+      if (h.side === 'w' && diff < -150) isBlunder = true;
+      if (h.side === 'b' && diff > 150) isBlunder = true;
+    }
+    
+    if (isBlunder) {
+      const bl = document.createElementNS(ns, "circle");
+      bl.setAttribute("cx", x);
+      bl.setAttribute("cy", y);
+      bl.setAttribute("r", "5");
+      bl.setAttribute("fill", "#E24B4A");
+      const title = document.createElementNS(ns, "title");
+      title.textContent = `Move ${h.move_number}: ${h.move || 'Start'} | ${(h.cp/100).toFixed(1)}`;
+      bl.appendChild(title);
+      svg.appendChild(bl);
+      
+      const q = document.createElementNS(ns, "text");
+      q.setAttribute("x", x);
+      q.setAttribute("y", y - 8);
+      q.setAttribute("font-size", "10px");
+      q.setAttribute("fill", "#E24B4A");
+      q.setAttribute("text-anchor", "middle");
+      q.setAttribute("font-weight", "bold");
+      q.textContent = "?";
+      svg.appendChild(q);
+    } else {
+      const c = document.createElementNS(ns, "circle");
+      c.setAttribute("cx", x);
+      c.setAttribute("cy", y);
+      c.setAttribute("r", "3");
+      c.setAttribute("fill", "#fff");
+      c.setAttribute("stroke", "#E6A817");
+      c.setAttribute("stroke-width", "1.5");
+      const title = document.createElementNS(ns, "title");
+      title.textContent = `Move ${h.move_number}: ${h.move || 'Start'} | ${(h.cp/100).toFixed(1)}`;
+      c.appendChild(title);
+      svg.appendChild(c);
+    }
+  }
+  container.appendChild(svg);
+}
+
+function hideGameOver() {
+  document.getElementById('gameover').classList.remove('show');
+}
+
+// ============================================================
+// Toast
+// ============================================================
+let _toastTimer = null;
+function toast(msg, type = '') {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className   = 'toast show' + (type ? ' ' + type : '');
+  clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => { el.className = 'toast'; }, 2600);
+}
+
+// ============================================================
+// Keyboard shortcut
+// ============================================================
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    selSq = null; legalTo = [];
+    document.getElementById('promo-modal').classList.remove('open');
+    if (G) renderBoard(G);
+  }
+  if (e.key === 'n' && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    openColorPicker();
+  }
+});
+
+// ============================================================
+// Init
+// ============================================================
+async function init() {
+  loadEvalBarPreference();
+  buildBoard();
+  try {
+    const res  = await fetch('/api/state');
+    const data = await res.json();
+    render(data);
+    checkEngineTurn();
+  } catch {
+    toast('Cannot reach server — make sure server.py is running', 'err');
+  }
+}
+
+init();
+
+// VERIFY: Eval bar moves smoothly after every move (human and engine)
+// VERIFY: Toggle hides bar and board recenters with no layout shift
+// VERIFY: Win% never reaches exactly 0% or 100% except at checkmate
+// VERIFY: Post-match overlay appears 800ms after game_over = true
+// VERIFY: SVG graph plots exactly eval_history.length data points
+// VERIFY: Blunder markers appear only on swings > 150cp
+// VERIFY: Play again resets board AND closes overlay AND clears eval_history
+// VERIFY: Eval bar toggle preference persists across page refresh
+</script>
+</body>
+</html>
