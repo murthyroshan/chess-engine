@@ -2139,6 +2139,150 @@ def iterative_deepening(board: Board, max_depth: int, tm: Optional['TimeManager'
     return best_move
 
 
+# // PHASE 7B: Post-game analysis helpers
+
+def get_pv(board: Board, max_len: int = 8) -> list:
+    """Reconstruct the principal variation from the TT for the current position."""
+    global _transposition_table
+    pv = []
+    visited_keys = set()
+    b = board.copy()
+    _init_zobrist(b)
+
+    for _ in range(max_len):
+        key = b.zobrist_key
+        if key in visited_keys:
+            break
+        visited_keys.add(key)
+        entry = _transposition_table.get(key)
+        if entry is None:
+            break
+        _, _, flag, tt_move = entry
+        if tt_move is None:
+            break
+        # Validate move is still legal
+        legal = legal_moves(b)
+        matched = None
+        for m in legal:
+            if (m.from_sq == tt_move.from_sq and m.to_sq == tt_move.to_sq and
+                    m.promotion == tt_move.promotion):
+                matched = m
+                break
+        if matched is None:
+            break
+        pv.append(matched)
+        make_move_v2(b, matched)
+    return pv
+
+
+def analyse_position(board: Board, max_depth: int = 16, time_limit: float = 2.0) -> list:
+    """
+    // PHASE 7B: Run a multi-pv analysis of the given position.
+    Returns a list of up to 3 dicts, each with:
+      {'move': Move, 'score': int, 'pv': [Move, ...]}
+    Uses iterative exclusion — search once, record best, exclude it, repeat.
+    """
+    global _nodes_searched, _killers, _transposition_table, _history_table
+
+    results = []
+    excluded: list = []
+
+    for _ in range(3):
+        # Save and clear TT + killers for a fresh search
+        _nodes_searched = 0
+        _killers = [[None, None] for _ in range(MAX_KILLERS_PLY)]
+        _history_table = [[0] * 120 for _ in range(13)]
+        _transposition_table.clear()
+
+        stop_ev = threading.Event()
+        tm = TimeManager(time_limit / 3, stop_ev)
+
+        best_move = None
+        best_score = -INF
+        _init_zobrist(board)
+        prev_score = 0
+
+        side = board.side
+
+        for depth in range(1, max_depth + 1):
+            if tm.should_stop():
+                break
+
+            if depth >= 3:
+                alpha = prev_score - 50
+                beta  = prev_score + 50
+            else:
+                alpha = -INF
+                beta  = INF
+
+            while True:
+                orig_alpha = alpha
+                orig_beta  = beta
+                pseudo  = generate_moves(board)
+                ordered = order_moves(pseudo, best_move, 0)
+
+                depth_best: Optional[Move] = None
+                score = -INF
+
+                for move in ordered:
+                    # Skip excluded moves (already found as best)
+                    if any(move.from_sq == e.from_sq and move.to_sq == e.to_sq
+                           and move.promotion == e.promotion for e in excluded):
+                        continue
+
+                    make_move_v2(board, move)
+                    if is_in_check(board, side):
+                        unmake_move_v2(board, move)
+                        continue
+
+                    val = -alphabeta(board, depth - 1, -beta, -alpha, 1, True, tm)
+                    unmake_move_v2(board, move)
+
+                    if tm.should_stop():
+                        break
+
+                    if val > score:
+                        score = val
+                        depth_best = move
+                        if score > alpha:
+                            alpha = score
+
+                if tm.should_stop():
+                    break
+
+                if score <= orig_alpha and orig_alpha > -INF:
+                    alpha = -INF
+                    continue
+                elif score >= orig_beta and orig_beta < INF:
+                    beta = INF
+                    continue
+
+                if depth_best is not None:
+                    best_move  = depth_best
+                    best_score = score
+                    prev_score = score
+                break
+
+        if best_move is None:
+            break
+
+        # Collect PV starting from this best move
+        make_move_v2(board, best_move)
+        pv_tail = get_pv(board, 5)
+        unmake_move_v2(board, best_move)
+
+        # Score from White's perspective
+        score_white = best_score if side == 1 else -best_score
+
+        results.append({
+            "move": best_move,
+            "score": score_white,
+            "pv": [best_move] + pv_tail
+        })
+        excluded.append(best_move)
+
+    return results
+
 
 # ============================================================
 # === GAME LOOP ===

@@ -65,3 +65,8 @@ desktop.ini
 *.log
 *.tmp
 *.bak
+
+# Temporary/test training output
+weights_epoch*.npy
+test_data.csv
+scratch/

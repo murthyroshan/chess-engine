@@ -8,11 +8,16 @@ import sys
 import time
 import threading
 import webbrowser
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, request, send_from_directory, Response, stream_with_context
 from flask_cors import CORS
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _DIR)
+
+import json
+import math
+import queue
+from concurrent.futures import ThreadPoolExecutor
 
 from yourfish import (
     Board, Move,
@@ -22,7 +27,8 @@ from yourfish import (
     wP, wN, wB, wR, wQ, wK,
     bP, bN, bB, bR, bQ, bK,
     EMPTY, OFF_BOARD, PIECE_SYMBOLS,
-    TimeManager, compute_zobrist
+    TimeManager, compute_zobrist,
+    analyse_position  # // PHASE 7B
 )
 
 app = Flask(__name__, static_folder='static', static_url_path='/static')
@@ -37,7 +43,7 @@ game = {
     "turn": "w",
     "human_side": 1,
     "move_history": [],
-    "position_history": [],
+    "position_history": [],   # // PHASE 7B: list of dicts (one per half-move)
     "captured_by_white": [],
     "captured_by_black": [],
     "eval_history": [],  # PHASE 7: track evaluation history
@@ -50,6 +56,25 @@ game = {
     "reason": None,
     "history_log": []
 }
+
+# // PHASE 7B: Analysis state (separate from per-game state so it persists after new_game)
+_analysis = {
+    "status": "idle",   # idle | running | complete
+    "progress": 0,
+    "total": 0,
+    "current_move": "",
+    "white_accuracy": None,
+    "black_accuracy": None,
+    "white_stats": {"brilliant": 0, "best": 0, "excellent": 0, "good": 0,
+                    "inaccuracy": 0, "mistake": 0, "blunder": 0},
+    "black_stats": {"brilliant": 0, "best": 0, "excellent": 0, "good": 0,
+                    "inaccuracy": 0, "mistake": 0, "blunder": 0},
+    "opening_name": None,
+    "critical_moment": None,
+    "moves": []         # copy of position_history enriched with analysis data
+}
+_analysis_lock = threading.Lock()
+_analysis_executor = ThreadPoolExecutor(max_workers=1)
 
 
 def is_insufficient_material(board: Board) -> bool:
@@ -106,8 +131,11 @@ def is_insufficient_material(board: Board) -> bool:
     return False
 
 
-def ai_should_offer_draw(absolute_cp, move_number, ai_side) -> bool:
+def ai_should_offer_draw(absolute_cp, move_number, ai_side, last_draw_offer_move) -> bool:
     # # PHASE 6B: AI draw offering logic
+    if move_number - last_draw_offer_move < 10:
+        return False
+        
     human_score = absolute_cp * (-ai_side)
     if human_score > 150 and move_number > 30:
         return True
@@ -400,6 +428,12 @@ def run_engine_search():
                 else:
                     game["captured_by_black"].append(captured_char)
                     
+            # // PHASE 7B: record position_history dict for engine move
+            move_number_idx = len(game["move_history"]) + 1
+            engine_side_label = "b" if game["human_side"] == 1 else "w"
+            fen_before_eng = board.to_fen()
+            eval_before_eng = game.get("_last_eval", 0)
+
             make_move_v2(board, eng_move)
 
             # # PHASE 6B: Draw conditions after engine move
@@ -422,22 +456,40 @@ def run_engine_search():
                 game["reason"] = "insufficient material"
 
             game["move_history"].append(san)
-            game["position_history"].append(board.to_fen())
             game["history_log"].append({
                 "move": eng_move,
                 "san": san,
                 "captured": captured_char
             })
             game["turn"] = "w" if board.side == 1 else "b"
-            
+
             # PHASE 7: call evaluate and append engine move eval
             eval_cp = evaluate(board)
             game["eval_history"].append({
                 "move_number": len(game["move_history"]),
-                "side": "b" if game["human_side"] == 1 else "w",
+                "side": engine_side_label,
                 "cp": eval_cp,
                 "move": str(eng_move)
             })
+
+            # // PHASE 7B: append rich dict to position_history
+            game["position_history"].append({
+                "move_number": move_number_idx,
+                "side": engine_side_label,
+                "move_uci": str(eng_move),
+                "move_san": san,
+                "fen_before": fen_before_eng,
+                "fen_after": board.to_fen(),
+                "eval_before": eval_before_eng,
+                "eval_after": eval_cp,
+                "classification": None,
+                "best_move_uci": None,
+                "best_move_san": None,
+                "best_move_eval": None,
+                "engine_line": None,
+                "cp_loss": None
+            })
+            game["_last_eval"] = eval_cp
             
             # Check game over after engine move
             terminal = announce_result(board)
@@ -461,8 +513,12 @@ def run_engine_search():
                 move_number = len(game["move_history"])
                 ai_side = -game["human_side"]
                 engine_side_char = "w" if game["human_side"] == -1 else "b"
-                if ai_should_offer_draw(eval_cp, move_number, ai_side):
+                if ai_should_offer_draw(eval_cp, move_number, ai_side, game.get("last_draw_offer_move", -100)):
                     game["draw_offer"] = {"pending": True, "offered_by": engine_side_char}
+                    game["last_draw_offer_move"] = move_number
+            else:
+                # // PHASE 7B: auto-trigger analysis on game over
+                _trigger_analysis(list(game["position_history"]))
 
 
 def init_game(color="white", time_limit_ms=300000, increment_ms=3000):
@@ -479,7 +535,8 @@ def init_game(color="white", time_limit_ms=300000, increment_ms=3000):
         "turn": "w",
         "human_side": human_side,
         "move_history": [],
-        "position_history": [b.to_fen()],
+        "position_history": [],          # // PHASE 7B: list of half-move dicts
+        "_last_eval": initial_eval,       # // PHASE 7B: tracks eval_before for next move
         "captured_by_white": [],
         "captured_by_black": [],
         # PHASE 7: initial evaluation entry
@@ -497,7 +554,8 @@ def init_game(color="white", time_limit_ms=300000, increment_ms=3000):
         "position_counts": {compute_zobrist(b): 1},
         "draw_claimable": False,
         "draw_offer": {"pending": False, "offered_by": None},
-        "ai_declined_draw": False
+        "ai_declined_draw": False,
+        "last_draw_offer_move": -100
     }
 
     # If human plays Black, the engine playing White must move first
@@ -588,6 +646,12 @@ def make_move_route():
             else:
                 game["captured_by_black"].append(captured_char)
 
+        # // PHASE 7B: capture fen_before and eval_before before applying move
+        fen_before_human = board.to_fen()
+        eval_before_human = game.get("_last_eval", 0)
+        human_side_label = "w" if game["human_side"] == 1 else "b"
+        move_number_h = len(game["move_history"]) + 1
+
         make_move_v2(board, move)
 
         # # PHASE 6B: Draw conditions after human move
@@ -610,7 +674,6 @@ def make_move_route():
             game["reason"] = "insufficient material"
 
         game["move_history"].append(san)
-        game["position_history"].append(board.to_fen())
         game["history_log"].append({
             "move": move,
             "san": san,
@@ -622,10 +685,29 @@ def make_move_route():
         eval_cp = evaluate(board)
         game["eval_history"].append({
             "move_number": len(game["move_history"]),
-            "side": "w" if game["human_side"] == 1 else "b",
+            "side": human_side_label,
             "cp": eval_cp,
             "move": str(move)
         })
+
+        # // PHASE 7B: append rich dict to position_history
+        game["position_history"].append({
+            "move_number": move_number_h,
+            "side": human_side_label,
+            "move_uci": str(move),
+            "move_san": san,
+            "fen_before": fen_before_human,
+            "fen_after": board.to_fen(),
+            "eval_before": eval_before_human,
+            "eval_after": eval_cp,
+            "classification": None,
+            "best_move_uci": None,
+            "best_move_san": None,
+            "best_move_eval": None,
+            "engine_line": None,
+            "cp_loss": None
+        })
+        game["_last_eval"] = eval_cp
 
         # Check for game over
         terminal = announce_result(board)
@@ -643,6 +725,8 @@ def make_move_route():
             else:
                 game["result"] = "Draw"
                 game["reason"] = "by 50-move rule"
+            # // PHASE 7B: auto-trigger analysis on game over
+            _trigger_analysis(list(game["position_history"]))
             return jsonify(build_state(game))
 
         # Trigger engine response asynchronously
@@ -695,8 +779,13 @@ def undo_route():
                             game["captured_by_black"].pop()
 
                 game["move_history"].pop()
-                game["position_history"].pop()
+                if game["position_history"]:
+                    game["position_history"].pop()
                 game["eval_history"].pop()
+
+            # // PHASE 7B: restore _last_eval from remaining eval_history
+            if game["eval_history"]:
+                game["_last_eval"] = game["eval_history"][-1]["cp"]
 
             # # PHASE 6B: Rebuild Zobrist hash counts after Undo
             temp_board = Board()
@@ -737,6 +826,9 @@ def resign_route():
         else:
             game["result"] = "White wins"
             game["reason"] = "by resignation"
+
+        # // PHASE 7B: trigger analysis on resign
+        _trigger_analysis(list(game["position_history"]))
 
         return jsonify(build_state(game))
 
@@ -861,20 +953,283 @@ def eval_history_route():
         return jsonify(game.get("eval_history", []))
 
 
+# ============================================================
+# // PHASE 7B: Post-game analysis engine
+# ============================================================
+
+def _calc_accuracy(cp_losses: list) -> float:
+    """// PHASE 7B: Accuracy formula matching lichess/chess.com."""
+    if not cp_losses:
+        return 100.0
+    avg = sum(cp_losses) / len(cp_losses)
+    acc = 103.1668 * math.exp(-0.04354 * avg) - 3.1669
+    return round(max(0.0, min(100.0, acc)), 1)
+
+
+def _classify_move(cp_loss: int, played_is_best: bool, is_sacrifice: bool) -> str:
+    """// PHASE 7B: Classify a move by centipawn loss."""
+    if played_is_best and cp_loss == 0 and is_sacrifice:
+        return "Brilliant"
+    if played_is_best:
+        return "Best"
+    if cp_loss <= 10:
+        return "Excellent"
+    if cp_loss <= 25:
+        return "Good"
+    if cp_loss <= 100:
+        return "Inaccuracy"
+    if cp_loss <= 200:
+        return "Mistake"
+    return "Blunder"
+
+
+# // PHASE 7B: SSE queue for streaming progress to browser
+_sse_queue: queue.Queue = queue.Queue(maxsize=200)
+
+
+def _run_analysis_worker(positions: list) -> None:
+    """// PHASE 7B: Background worker that analyses every position and emits SSE progress."""
+    global _analysis
+    total = len(positions)
+
+    with _analysis_lock:
+        _analysis["status"] = "running"
+        _analysis["progress"] = 0
+        _analysis["total"] = total
+        _analysis["moves"] = [dict(p) for p in positions]
+        _analysis["white_stats"] = {k: 0 for k in
+            ["brilliant", "best", "excellent", "good", "inaccuracy", "mistake", "blunder"]}
+        _analysis["black_stats"] = {k: 0 for k in
+            ["brilliant", "best", "excellent", "good", "inaccuracy", "mistake", "blunder"]}
+        _analysis["critical_moment"] = None
+        _analysis["opening_name"] = None
+        _analysis["white_accuracy"] = None
+        _analysis["black_accuracy"] = None
+
+    white_losses: list = []
+    black_losses: list = []
+    max_swing = 0
+    critical_idx = None
+
+    for idx, pos in enumerate(_analysis["moves"]):
+        try:
+            b = Board()
+            b.parse_fen(pos["fen_before"])
+
+            results = analyse_position(b, max_depth=12, time_limit=1.5)
+
+            if not results:
+                continue
+
+            best = results[0]
+            best_uci = str(best["move"])
+            best_score = best["score"]   # always from White's perspective
+
+            # Build SAN for best move
+            b2 = Board()
+            b2.parse_fen(pos["fen_before"])
+            best_san = ""
+            try:
+                best_san = to_san(b2, best["move"])
+            except Exception:
+                best_san = best_uci
+
+            # PV line as SAN string (first 5 moves)
+            pv_line = ""
+            try:
+                pv_board = Board()
+                pv_board.parse_fen(pos["fen_before"])
+                pv_parts = []
+                for pv_move in best["pv"][:5]:
+                    pv_parts.append(to_san(pv_board, pv_move))
+                    make_move_v2(pv_board, pv_move)
+                pv_line = " ".join(pv_parts)
+            except Exception:
+                pv_line = best_uci
+
+            # cp_loss: how much worse played move was vs best, always non-negative
+            # best_score and eval_after_played are both White-perspective centipawns
+            side = pos["side"]
+            eval_after_played = pos["eval_after"]
+            if side == "w":
+                # White wants higher eval; loss = best - actual (floored at 0)
+                cp_loss = max(0, best_score - eval_after_played)
+            else:
+                # Black wants lower White eval; best for Black = lowest best_score
+                # loss = actual_white_eval - best_white_eval (floored at 0)
+                cp_loss = max(0, eval_after_played - best_score)
+
+            played_is_best = (best_uci == pos["move_uci"])
+
+            # Detect sacrifice: played move captured nothing but improved position
+            is_sacrifice = (pos["move_uci"] and
+                            len(pos["move_uci"]) == 4 and
+                            played_is_best and cp_loss == 0)
+
+            classification = _classify_move(cp_loss, played_is_best, is_sacrifice)
+
+            # Track cp swing for critical moment
+            swing = abs(eval_after_played - pos["eval_before"])
+            if swing > max_swing:
+                max_swing = swing
+                critical_idx = idx
+
+            # Accuracy tracking
+            if side == "w":
+                white_losses.append(cp_loss)
+            else:
+                black_losses.append(cp_loss)
+
+            # Update analysis moves entry
+            with _analysis_lock:
+                _analysis["moves"][idx]["classification"] = classification
+                _analysis["moves"][idx]["best_move_uci"] = best_uci
+                _analysis["moves"][idx]["best_move_san"] = best_san
+                _analysis["moves"][idx]["best_move_eval"] = best_score
+                _analysis["moves"][idx]["engine_line"] = pv_line
+                _analysis["moves"][idx]["cp_loss"] = cp_loss
+
+                key = classification.lower()
+                if side == "w":
+                    if key in _analysis["white_stats"]:
+                        _analysis["white_stats"][key] += 1
+                else:
+                    if key in _analysis["black_stats"]:
+                        _analysis["black_stats"][key] += 1
+
+                _analysis["progress"] = idx + 1
+                _analysis["current_move"] = pos.get("move_san", "")
+                _analysis["white_accuracy"] = _calc_accuracy(white_losses)
+                _analysis["black_accuracy"] = _calc_accuracy(black_losses)
+                _analysis["critical_moment"] = critical_idx
+
+        except Exception as e:
+            print(f"  [Analysis] Error at move {idx}: {e}")
+
+        # Push SSE event
+        try:
+            _sse_queue.put_nowait(json.dumps({
+                "progress": idx + 1,
+                "total": total,
+                "current_move": pos.get("move_san", "")
+            }))
+        except queue.Full:
+            pass
+
+    with _analysis_lock:
+        _analysis["status"] = "complete"
+        _analysis["critical_moment"] = critical_idx
+
+    # Signal SSE stream to close
+    try:
+        _sse_queue.put_nowait("__done__")
+    except queue.Full:
+        pass
+
+
+def _trigger_analysis(positions: list) -> None:
+    """// PHASE 7B: Submit analysis job to background executor."""
+    if not positions:
+        return
+    _analysis_executor.submit(_run_analysis_worker, positions)
+
+
+@app.route('/analyse_game', methods=['POST'])
+@app.route('/api/analyse_game', methods=['POST'])
+def analyse_game_route():
+    """// PHASE 7B: Manually trigger post-game analysis."""
+    with _lock:
+        if not game["game_over"]:
+            return jsonify({"error": "Game is not over yet."}), 400
+        positions = list(game["position_history"])
+
+    _trigger_analysis(positions)
+    return jsonify({"status": "started", "total": len(positions)})
+
+
+@app.route('/analysis_progress', methods=['GET'])
+@app.route('/api/analysis_progress', methods=['GET'])
+def analysis_progress_route():
+    """// PHASE 7B: SSE stream of analysis progress events."""
+    def generate():
+        # Drain any stale events first
+        while not _sse_queue.empty():
+            try:
+                _sse_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        while True:
+            try:
+                msg = _sse_queue.get(timeout=30)
+                if msg == "__done__":
+                    yield "data: {\"done\": true}\n\n"
+                    break
+                yield f"data: {msg}\n\n"
+            except queue.Empty:
+                # heartbeat
+                yield "data: {}\n\n"
+
+    return Response(
+        stream_with_context(generate()),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no"
+        }
+    )
+
+
+@app.route('/analysis_report', methods=['GET'])
+@app.route('/api/analysis_report', methods=['GET'])
+def analysis_report_route():
+    """// PHASE 7B: Return the completed analysis report."""
+    with _analysis_lock:
+        # Return a copy — strip non-serialisable fields
+        moves_out = []
+        for m in _analysis["moves"]:
+            moves_out.append({
+                k: v for k, v in m.items()
+                if k not in ("_board",)
+            })
+        return jsonify({
+            "status": _analysis["status"],
+            "progress": _analysis["progress"],
+            "total": _analysis["total"],
+            "white_accuracy": _analysis["white_accuracy"],
+            "black_accuracy": _analysis["black_accuracy"],
+            "white_stats": _analysis["white_stats"],
+            "black_stats": _analysis["black_stats"],
+            "opening_name": _analysis["opening_name"],
+            "critical_moment": _analysis["critical_moment"],
+            "moves": moves_out
+        })
+
+
 # ---- INITIALISATION ----
 
 # Set up default game on startup
 init_game("white", 300000, 3000)
 
-# Load NNUE weights if weights.npy exists
-_weights_file = os.path.join(_DIR, "weights.npy")
-if os.path.exists(_weights_file):
+# NNUE weights are NOT loaded automatically — the undertrained weights.npy
+# would make the engine play much weaker than the handcrafted evaluation.
+# To enable NNUE, pass --nnue on the command line:
+#   python server.py --nnue weights.npy
+_nnue_arg = None
+for _i, _arg in enumerate(sys.argv[1:], 1):
+    if _arg == "--nnue" and _i < len(sys.argv):
+        _nnue_arg = sys.argv[_i + 1] if _i + 1 < len(sys.argv) else None
+        break
+
+if _nnue_arg and os.path.exists(_nnue_arg):
     try:
         from yourfish import load_nnue
-        load_nnue(_weights_file)
-        print(f"  [NNUE] Successfully loaded weights from {_weights_file}")
+        load_nnue(_nnue_arg)
+        print(f"  [NNUE] Successfully loaded weights from {_nnue_arg}")
     except Exception as e:
         print(f"  [NNUE] Failed to load weights: {e}")
+else:
+    print("  [Eval] Using handcrafted evaluation (Phase 3/4). Pass --nnue weights.npy to enable NNUE.")
 
 
 def main():

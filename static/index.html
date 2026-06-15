@@ -943,6 +943,206 @@
       background: var(--accent);
       border-color: var(--accent);
     }
+
+    /* ================================================================
+       POST-GAME ANALYSIS SYSTEM (PHASE 7B)
+       ================================================================ */
+    .analysis-container {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      gap: 12px;
+    }
+    .analysis-loading-state {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 20px 16px;
+      gap: 12px;
+      text-align: center;
+    }
+    .analysis-progress-bar {
+      width: 100%;
+      height: 6px;
+      background: var(--bg3);
+      border-radius: 3px;
+      overflow: hidden;
+      margin-top: 8px;
+    }
+    .analysis-progress-fill {
+      height: 100%;
+      background: var(--accent);
+      width: 0%;
+      transition: width 0.2s ease;
+    }
+    
+    .accuracy-header {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 6px;
+    }
+    .accuracy-card {
+      background: var(--bg3);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      text-align: center;
+    }
+    .accuracy-val {
+      font-size: 20px;
+      font-weight: 700;
+      margin-top: 2px;
+    }
+    .accuracy-card.white { border-color: rgba(255,255,255,0.15); }
+    .accuracy-card.black { border-color: rgba(88,166,255,0.15); }
+    .accuracy-card.white .accuracy-val { color: #ffffff; }
+    .accuracy-card.black .accuracy-val { color: var(--accent); }
+
+    .stats-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11px;
+      margin: 4px 0;
+    }
+    .stats-table th {
+      color: var(--text-muted);
+      font-weight: 500;
+      padding: 3px;
+      text-align: center;
+    }
+    .stats-table td {
+      padding: 5px 3px;
+      text-align: center;
+      border-bottom: 1px solid rgba(255,255,255,0.03);
+    }
+    .stats-label-cell {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+    }
+
+    /* Badges & Classes */
+    .badge-class {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      font-size: 9px;
+      font-weight: bold;
+      color: #fff;
+    }
+    .badge-brilliant  { background: #15b8a6; color: #fff; box-shadow: 0 0 6px #15b8a6; }
+    .badge-best       { background: #22c55e; }
+    .badge-excellent  { background: #3b82f6; }
+    .badge-good       { background: #6366f1; }
+    .badge-inaccuracy { background: #eab308; color: #000; }
+    .badge-mistake    { background: #f97316; }
+    .badge-blunder    { background: #ef4444; box-shadow: 0 0 6px rgba(239,68,68,0.4); }
+
+    .class-text-brilliant  { color: #15b8a6; font-weight: 700; }
+    .class-text-best       { color: #22c55e; font-weight: 700; }
+    .class-text-excellent  { color: #3b82f6; font-weight: 600; }
+    .class-text-good       { color: #6366f1; font-weight: 600; }
+    .class-text-inaccuracy { color: #eab308; font-weight: 600; }
+    .class-text-mistake    { color: #f97316; font-weight: 600; }
+    .class-text-blunder    { color: #ef4444; font-weight: 700; }
+
+    /* Scrollable analysis move list */
+    .analysis-moves-scroll {
+      max-height: 200px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg2);
+      scrollbar-width: thin;
+      scrollbar-color: var(--border2) transparent;
+    }
+    .analysis-move-row {
+      display: grid;
+      grid-template-columns: 32px 1fr 1fr;
+      align-items: center;
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .analysis-move-row:last-child {
+      border-bottom: none;
+    }
+    .analysis-move-cell {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      padding: 2px 4px;
+      border-radius: 4px;
+      transition: var(--trans);
+    }
+    .analysis-move-cell:hover {
+      background: rgba(255,255,255,0.05);
+    }
+    .analysis-move-cell.selected {
+      background: rgba(88,166,255,0.15);
+      color: #fff;
+    }
+    .move-number-col {
+      color: var(--text-subtle);
+      font-family: 'JetBrains Mono', monospace;
+    }
+
+    /* Move Detail Card */
+    .detail-card {
+      background: var(--bg2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px;
+      margin-top: 10px;
+    }
+    .detail-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+    .detail-title {
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .detail-played {
+      font-size: 12px;
+      margin-bottom: 4px;
+    }
+    .detail-best {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+    .detail-line {
+      font-size: 11px;
+      font-family: 'JetBrains Mono', monospace;
+      background: var(--bg3);
+      padding: 4px 6px;
+      border-radius: 4px;
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+      margin-top: 4px;
+      white-space: nowrap;
+      overflow-x: auto;
+    }
+
+    /* Brilliant Golden Flash keyframes */
+    @keyframes brilliant-flash {
+      0% { box-shadow: 0 0 0 0px rgba(21,184,166,0.8); background-color: rgba(21,184,166,0.6); }
+      50% { box-shadow: 0 0 16px 8px rgba(21,184,166,0.3); background-color: rgba(21,184,166,0.2); }
+      100% { box-shadow: 0 0 0 0px rgba(21,184,166,0); }
+    }
+    .sq.brilliant-anim {
+      animation: brilliant-flash 1.2s ease-out 1;
+    }
   </style>
 </head>
 <body>
@@ -999,7 +1199,8 @@
           </div>
         </div>
 
-        <div class="board-inner">
+        <div class="board-inner" style="position: relative;">
+          <canvas id="board-arrows" style="display: none; position: absolute; top: 0; left: 0; width: var(--board-size); height: var(--board-size); pointer-events: none; z-index: 10;"></canvas>
           <div id="chess-board"></div>
           <div class="file-labels" id="file-labels"></div>
         </div>
@@ -1017,6 +1218,9 @@
           <div class="clock" id="clock-bottom">05:00</div>
         </div>
       </div>
+
+      <!-- Move Detail Panel (Phase 7B) -->
+      <div id="board-detail-panel" class="detail-card" style="display: none; width: calc(var(--board-size) + 24px); margin-top: 10px; flex-shrink: 0;"></div>
 
     </div><!-- /board-col -->
 
@@ -1053,10 +1257,64 @@
       </div>
 
       <!-- Move history -->
-      <div class="card history-card">
+      <div class="card history-card" id="history-panel-card">
         <div class="card-head">Move History</div>
         <div class="history-scroll" id="history-scroll">
           <div class="history-empty" id="history-empty">No moves yet</div>
+        </div>
+      </div>
+
+      <!-- Post-game Analysis (Phase 7B) -->
+      <div class="card history-card" id="analysis-card" style="display: none;">
+        <div class="card-head" style="display: flex; align-items: center; justify-content: space-between; padding: 10px 16px;">
+          <span>Game Review</span>
+          <button class="btn btn-gray" id="export-pgn-btn" style="padding: 4px 8px; font-size: 11px; margin: 0; line-height: 1.2;" onclick="exportAnnotatedPGN()">Export PGN</button>
+        </div>
+        
+        <!-- Loading state -->
+        <div class="analysis-loading-state" id="analysis-loading">
+          <div class="spin" style="width: 24px; height: 24px; border-width: 3px; margin: 0 auto 12px auto;"></div>
+          <div style="font-weight: 600; font-size: 13px; margin-bottom: 4px;">Running Game Review…</div>
+          <div id="analysis-loading-move" style="font-size: 11px; color: var(--text-muted);">Analyzing moves...</div>
+          <div class="analysis-progress-bar">
+            <div class="analysis-progress-fill" id="analysis-progress-fill"></div>
+          </div>
+        </div>
+
+        <!-- Report content (hidden initially) -->
+        <div class="analysis-container" id="analysis-report-content" style="display: none; min-height: 0; flex: 1; overflow-y: auto; padding: 12px;">
+          <!-- Accuracy cards -->
+          <div class="accuracy-header">
+            <div class="accuracy-card white">
+              <div style="font-size: 10px; color: var(--text-muted); text-transform: uppercase; font-weight: 600;">White Accuracy</div>
+              <div class="accuracy-val" id="accuracy-white">0%</div>
+            </div>
+            <div class="accuracy-card black">
+              <div style="font-size: 10px; color: var(--text-muted); text-transform: uppercase; font-weight: 600;">Black Accuracy</div>
+              <div class="accuracy-val" id="accuracy-black">0%</div>
+            </div>
+          </div>
+
+          <!-- Stats Table -->
+          <div style="overflow-x: auto;">
+            <table class="stats-table">
+              <thead>
+                <tr>
+                  <th style="text-align: left;">Classification</th>
+                  <th>White</th>
+                  <th>Black</th>
+                </tr>
+              </thead>
+              <tbody id="stats-table-body">
+                <!-- Dynamically populated -->
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Move List -->
+          <div class="analysis-moves-scroll" id="analysis-moves-scroll">
+            <!-- Dynamically populated -->
+          </div>
         </div>
       </div>
 
@@ -1357,6 +1615,12 @@ function render(st) {
     gameOverTimeout = setTimeout(() => {
       showGraphOverlay(st.result, st.reason);
     }, 800);
+    
+    // PHASE 7B: Automatically trigger post-game analysis in the background
+    if (!_analysisTriggered) {
+      _analysisTriggered = true;
+      checkAndStartAnalysis();
+    }
   }
 
   // PHASE 6B: Offer Draw and Claim Draw button visibility
@@ -1810,6 +2074,10 @@ function selectPreset(limit, inc, btnId) {
 }
 
 async function startNewGame(color) {
+  // PHASE 7B: Reset post-game analysis state
+  _analysisTriggered = false;
+  resetAnalysisMode();
+
   document.getElementById('color-modal').classList.remove('open');
   hideGameOver();
   selSq  = null;
@@ -2377,6 +2645,566 @@ document.addEventListener('keydown', e => {
   if (e.key === 'n' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
     openColorPicker();
+  }
+});
+
+// ============================================================
+// PHASE 7B: Post-Game Analysis helper functions
+// ============================================================
+let _analysisTriggered = false;
+let analysisSSE = null;
+let analysisPollTimer = null;
+let analysisMoves = [];
+let currentAnalysisIdx = null;
+
+function parseFen(fen) {
+  const parts = fen.split(' ');
+  const rows = parts[0].split('/');
+  const board = [];
+  for (let r = 0; r < 8; r++) {
+    const row = [];
+    const fenRow = rows[r];
+    for (let i = 0; i < fenRow.length; i++) {
+      const c = fenRow[i];
+      if (c >= '1' && c <= '8') {
+        const spaces = parseInt(c, 10);
+        for (let s = 0; s < spaces; s++) {
+          row.push('.');
+        }
+      } else {
+        row.push(c);
+      }
+    }
+    board.push(row);
+  }
+  return board;
+}
+
+function getSquareCenter(name) {
+  const sq = document.getElementById('s' + name);
+  const board = document.getElementById('chess-board');
+  if (!sq || !board) return null;
+  const sqRect = sq.getBoundingClientRect();
+  const boardRect = board.getBoundingClientRect();
+  return {
+    x: sqRect.left - boardRect.left + sqRect.width / 2,
+    y: sqRect.top - boardRect.top + sqRect.height / 2
+  };
+}
+
+function clearArrows() {
+  const canvas = document.getElementById('board-arrows');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+}
+
+function drawArrow(ctx, x1, y1, x2, y2, color, width = 6) {
+  const angle = Math.atan2(y2 - y1, x2 - y1);
+  const dist = Math.hypot(x2 - x1, y2 - y1);
+  if (dist < 10) return;
+  
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = width;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  const headLength = width * 2.2;
+  const headWidth = width * 2.0;
+
+  const lineEndX = x2 - headLength * Math.cos(angle);
+  const lineEndY = y2 - headLength * Math.sin(angle);
+
+  // Line
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(lineEndX, lineEndY);
+  ctx.stroke();
+
+  // Arrowhead
+  ctx.save();
+  ctx.translate(x2, y2);
+  ctx.rotate(angle);
+  
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(-headLength, -headWidth / 2);
+  ctx.lineTo(-headLength * 0.8, 0);
+  ctx.lineTo(-headLength, headWidth / 2);
+  ctx.closePath();
+  ctx.fill();
+  
+  ctx.restore();
+}
+
+function drawMoveArrows(playedMoveUci, bestMoveUci, classification) {
+  const canvas = document.getElementById('board-arrows');
+  const board = document.getElementById('chess-board');
+  if (!canvas || !board) return;
+  
+  canvas.width = board.clientWidth;
+  canvas.height = board.clientHeight;
+  canvas.style.display = 'block';
+  
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  
+  const isBlunder = (classification === 'Blunder');
+  const isMistake = (classification === 'Mistake');
+  const isInaccuracy = (classification === 'Inaccuracy');
+  
+  // Played move (suboptimal)
+  if ((isBlunder || isMistake || isInaccuracy) && playedMoveUci && playedMoveUci.length >= 4) {
+    const from = playedMoveUci.substring(0, 2);
+    const to = playedMoveUci.substring(2, 4);
+    const pt1 = getSquareCenter(from);
+    const pt2 = getSquareCenter(to);
+    if (pt1 && pt2) {
+      const color = isBlunder ? 'rgba(239, 68, 68, 0.6)' : 'rgba(249, 115, 22, 0.6)';
+      drawArrow(ctx, pt1.x, pt1.y, pt2.x, pt2.y, color, 6);
+    }
+  }
+  
+  // Best move (if different)
+  if (bestMoveUci && bestMoveUci.length >= 4 && bestMoveUci !== playedMoveUci) {
+    const from = bestMoveUci.substring(0, 2);
+    const to = bestMoveUci.substring(2, 4);
+    const pt1 = getSquareCenter(from);
+    const pt2 = getSquareCenter(to);
+    if (pt1 && pt2) {
+      drawArrow(ctx, pt1.x, pt1.y, pt2.x, pt2.y, 'rgba(59, 130, 246, 0.7)', 6);
+    }
+  }
+  
+  // Brilliant animation trigger
+  if (classification === 'Brilliant' && playedMoveUci && playedMoveUci.length >= 4) {
+    const to = playedMoveUci.substring(2, 4);
+    const toEl = document.getElementById('s' + to);
+    if (toEl) {
+      toEl.classList.add('brilliant-anim');
+      setTimeout(() => {
+        toEl.classList.remove('brilliant-anim');
+      }, 1200);
+    }
+  }
+}
+
+function checkAndStartAnalysis() {
+  document.getElementById('history-panel-card').style.display = 'none';
+  const card = document.getElementById('analysis-card');
+  card.style.display = 'flex';
+  
+  fetch('/analysis_report')
+    .then(res => res.json())
+    .then(report => {
+      if (report.status === 'complete') {
+        showAnalysisReport(report);
+      } else if (report.status === 'running') {
+        showAnalysisLoading(report.progress, report.total, report.moves[report.progress - 1]?.move_san || '');
+        connectAnalysisSSE();
+      } else {
+        fetch('/analyse_game', { method: 'POST' })
+          .then(res => res.json())
+          .then(startData => {
+            showAnalysisLoading(0, startData.total || (G?.history ? G.history.length : 0), 'Starting...');
+            connectAnalysisSSE();
+          })
+          .catch(err => {
+            console.error("Trigger analysis error:", err);
+            toast('Failed to start game analysis', 'err');
+          });
+      }
+    })
+    .catch(err => {
+      console.error("Fetch report error:", err);
+    });
+}
+
+function connectAnalysisSSE() {
+  if (analysisSSE) {
+    analysisSSE.close();
+  }
+  analysisSSE = new EventSource('/analysis_progress');
+  
+  analysisSSE.onmessage = function(e) {
+    try {
+      const data = JSON.parse(e.data);
+      if (data.done) {
+        analysisSSE.close();
+        analysisSSE = null;
+        fetch('/analysis_report')
+          .then(res => res.json())
+          .then(report => {
+            showAnalysisReport(report);
+          });
+      } else if (data.progress !== undefined) {
+        showAnalysisLoading(data.progress, data.total, data.current_move);
+      }
+    } catch (err) {
+      console.error("SSE parse error:", err);
+    }
+  };
+  
+  analysisSSE.onerror = function(err) {
+    console.error("SSE error, falling back to polling:", err);
+    analysisSSE.close();
+    analysisSSE = null;
+    pollAnalysisReport();
+  };
+}
+
+function pollAnalysisReport() {
+  if (analysisPollTimer) clearInterval(analysisPollTimer);
+  analysisPollTimer = setInterval(() => {
+    fetch('/analysis_report')
+      .then(res => res.json())
+      .then(report => {
+        if (report.status === 'complete') {
+          clearInterval(analysisPollTimer);
+          showAnalysisReport(report);
+        } else if (report.status === 'running') {
+          showAnalysisLoading(report.progress, report.total, report.moves[report.progress - 1]?.move_san || '');
+        }
+      })
+      .catch(err => {
+        console.error("Poll report error:", err);
+      });
+  }, 1500);
+}
+
+function showAnalysisLoading(progress, total, currentMove) {
+  document.getElementById('analysis-loading').style.display = 'block';
+  document.getElementById('analysis-report-content').style.display = 'none';
+  
+  const pct = total > 0 ? Math.round((progress / total) * 100) : 0;
+  document.getElementById('analysis-progress-fill').style.width = pct + '%';
+  document.getElementById('analysis-loading-move').textContent = `Analyzing move ${progress}/${total}: ${currentMove || ''}`;
+}
+
+function showAnalysisReport(report) {
+  document.getElementById('analysis-loading').style.display = 'none';
+  document.getElementById('analysis-report-content').style.display = 'flex';
+  
+  document.getElementById('accuracy-white').textContent = (report.white_accuracy ?? 0) + '%';
+  document.getElementById('accuracy-black').textContent = (report.black_accuracy ?? 0) + '%';
+  
+  const tbody = document.getElementById('stats-table-body');
+  tbody.innerHTML = '';
+  
+  const categories = [
+    { key: 'brilliant', name: 'Brilliant', symbol: '🌟', badge: 'badge-brilliant' },
+    { key: 'best', name: 'Best Move', symbol: '🎯', badge: 'badge-best' },
+    { key: 'excellent', name: 'Excellent', symbol: '✨', badge: 'badge-excellent' },
+    { key: 'good', name: 'Good', symbol: '👍', badge: 'badge-good' },
+    { key: 'inaccuracy', name: 'Inaccuracy', symbol: '❓', badge: 'badge-inaccuracy' },
+    { key: 'mistake', name: 'Mistake', symbol: '❓❓', badge: 'badge-mistake' },
+    { key: 'blunder', name: 'Blunder', symbol: '❌', badge: 'badge-blunder' }
+  ];
+  
+  categories.forEach(cat => {
+    const wVal = report.white_stats?.[cat.key] ?? 0;
+    const bVal = report.black_stats?.[cat.key] ?? 0;
+    
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td style="text-align: left;">
+        <div class="stats-label-cell">
+          <span class="badge-class ${cat.badge}">${cat.symbol}</span>
+          <span>${cat.name}</span>
+        </div>
+      </td>
+      <td><strong>${wVal}</strong></td>
+      <td><strong>${bVal}</strong></td>
+    `;
+    tbody.appendChild(tr);
+  });
+  
+  const moveScroll = document.getElementById('analysis-moves-scroll');
+  moveScroll.innerHTML = '';
+  analysisMoves = report.moves || [];
+  
+  let rowEl = null;
+  analysisMoves.forEach((m, idx) => {
+    const moveNum = Math.floor(idx / 2) + 1;
+    const isWhite = (m.side === 'w');
+    
+    if (isWhite) {
+      rowEl = document.createElement('div');
+      rowEl.className = 'analysis-move-row';
+      
+      const numSpan = document.createElement('span');
+      numSpan.className = 'move-number-col';
+      numSpan.textContent = moveNum + '.';
+      rowEl.appendChild(numSpan);
+      
+      const wSpan = createAnalysisMoveCell(m, idx);
+      rowEl.appendChild(wSpan);
+      
+      const bSpan = document.createElement('span');
+      bSpan.id = `analysis-move-empty-${moveNum}`;
+      bSpan.className = 'analysis-move-cell';
+      bSpan.style.color = 'transparent';
+      bSpan.textContent = '...';
+      rowEl.appendChild(bSpan);
+      
+      moveScroll.appendChild(rowEl);
+    } else {
+      const emptyCell = document.getElementById(`analysis-move-empty-${moveNum}`);
+      if (emptyCell) {
+        const bSpan = createAnalysisMoveCell(m, idx);
+        emptyCell.replaceWith(bSpan);
+      }
+    }
+  });
+  
+  if (analysisMoves.length > 0) {
+    navigateToMove(analysisMoves.length - 1);
+  }
+}
+
+function getBadgeClass(classification) {
+  switch (classification) {
+    case 'Brilliant': return 'badge-brilliant';
+    case 'Best': return 'badge-best';
+    case 'Excellent': return 'badge-excellent';
+    case 'Good': return 'badge-good';
+    case 'Inaccuracy': return 'badge-inaccuracy';
+    case 'Mistake': return 'badge-mistake';
+    case 'Blunder': return 'badge-blunder';
+    default: return 'badge-best';
+  }
+}
+
+function getBadgeSymbol(classification) {
+  switch (classification) {
+    case 'Brilliant': return '🌟';
+    case 'Best': return '🎯';
+    case 'Excellent': return '✨';
+    case 'Good': return '👍';
+    case 'Inaccuracy': return '❓';
+    case 'Mistake': return '❓❓';
+    case 'Blunder': return '❌';
+    default: return '';
+  }
+}
+
+function createAnalysisMoveCell(m, idx) {
+  const span = document.createElement('span');
+  span.className = 'analysis-move-cell';
+  span.dataset.idx = idx;
+  span.onclick = (e) => {
+    e.stopPropagation();
+    navigateToMove(idx);
+  };
+  
+  const moveText = document.createElement('span');
+  moveText.textContent = m.move_san || m.move_uci;
+  moveText.style.fontWeight = '500';
+  span.appendChild(moveText);
+  
+  if (m.classification) {
+    const badge = document.createElement('span');
+    badge.className = `badge-class ${getBadgeClass(m.classification)}`;
+    badge.textContent = getBadgeSymbol(m.classification);
+    badge.title = m.classification;
+    badge.style.marginLeft = '4px';
+    span.appendChild(badge);
+  }
+  
+  return span;
+}
+
+function navigateToMove(idx) {
+  currentAnalysisIdx = idx;
+  
+  document.querySelectorAll('.analysis-move-cell').forEach(el => {
+    el.classList.toggle('selected', parseInt(el.dataset.idx, 10) === idx);
+  });
+  
+  const m = analysisMoves[idx];
+  if (!m) return;
+  
+  const board2d = parseFen(m.fen_after);
+  let lastMove = null;
+  if (m.move_uci && m.move_uci.length >= 4) {
+    lastMove = {
+      from: m.move_uci.substring(0, 2),
+      to: m.move_uci.substring(2, 4)
+    };
+  }
+  
+  const mockState = {
+    board: board2d,
+    last_move: lastMove,
+    in_check: false,
+    king_sq: null,
+    human_side: G?.human_side || 1
+  };
+  renderBoard(mockState);
+  
+  clearArrows();
+  drawMoveArrows(m.move_uci, m.best_move_uci, m.classification);
+  
+  updateDetailPanel(m);
+}
+
+function updateDetailPanel(m) {
+  const panel = document.getElementById('board-detail-panel');
+  if (!panel) return;
+  
+  panel.style.display = 'block';
+  
+  const classification = m.classification || 'Best';
+  let classText = `<span class="class-text-${classification.toLowerCase()}">${classification}</span>`;
+  
+  const evalAfter = (m.eval_after / 100).toFixed(2);
+  const evalBefore = (m.eval_before / 100).toFixed(2);
+  const bestEval = (m.best_move_eval / 100).toFixed(2);
+  
+  let explanation = '';
+  if (classification === 'Brilliant') {
+    explanation = `🌟 Brilliant sacrifice! This was the best move and significantly improved the position.`;
+  } else if (classification === 'Best') {
+    explanation = `🎯 The best move in this position, maintaining a score of ${evalAfter}.`;
+  } else if (classification === 'Excellent' || classification === 'Good') {
+    explanation = `✨ A solid move that maintains control. Position eval is ${evalAfter}.`;
+  } else if (classification === 'Inaccuracy') {
+    explanation = `❓ An inaccuracy. Better was <strong>${m.best_move_san || m.best_move_uci}</strong> (${bestEval}).`;
+  } else if (classification === 'Mistake') {
+    explanation = `❓❓ A mistake. Best move was <strong>${m.best_move_san || m.best_move_uci}</strong>, which would have given ${bestEval}.`;
+  } else if (classification === 'Blunder') {
+    explanation = `❌ Blunder! <strong>${m.best_move_san || m.best_move_uci}</strong> was much better, dropping evaluation from ${evalBefore} to ${evalAfter}.`;
+  }
+  
+  panel.innerHTML = `
+    <div class="detail-header">
+      <div class="detail-title">${classText}</div>
+      <div style="font-size: 11px; color: var(--text-muted); font-family: monospace;">Eval: ${evalAfter}</div>
+    </div>
+    <div class="detail-played"><strong>${m.move_san || m.move_uci}</strong> was played.</div>
+    <div class="detail-best">${explanation}</div>
+    ${m.engine_line ? `<div class="detail-line">Line: ${m.engine_line}</div>` : ''}
+    <div style="display: flex; gap: 8px; margin-top: 10px;">
+      <button class="btn btn-gray" style="padding: 4px 8px; font-size: 11px; margin: 0; flex: 1;" onclick="sharePosition('${m.fen_after}')">📋 Copy FEN</button>
+    </div>
+  `;
+}
+
+function sharePosition(fen) {
+  navigator.clipboard.writeText(fen)
+    .then(() => {
+      toast('FEN copied to clipboard!', 'info');
+    })
+    .catch(err => {
+      console.error('Copy FEN error:', err);
+      toast('Failed to copy FEN', 'err');
+    });
+}
+
+function exportAnnotatedPGN() {
+  if (!analysisMoves || analysisMoves.length === 0) {
+    toast('No analysis data to export', 'err');
+    return;
+  }
+  
+  let pgn = '';
+  const date = new Date().toISOString().slice(0, 10).replace(/-/g, '.');
+  pgn += `[Event "YourFish Chess Match"]\n`;
+  pgn += `[Site "Localhost"]\n`;
+  pgn += `[Date "${date}"]\n`;
+  pgn += `[Round "1"]\n`;
+  
+  const whitePlayer = G?.human_side === 1 ? 'You' : 'YourFish';
+  const blackPlayer = G?.human_side === -1 ? 'You' : 'YourFish';
+  pgn += `[White "${whitePlayer}"]\n`;
+  pgn += `[Black "${blackPlayer}"]\n`;
+  
+  const whiteAcc = document.getElementById('accuracy-white').textContent;
+  const blackAcc = document.getElementById('accuracy-black').textContent;
+  pgn += `[WhiteAccuracy "${whiteAcc}"]\n`;
+  pgn += `[BlackAccuracy "${blackAcc}"]\n`;
+  pgn += `[Result "${G?.result || '*'}"]\n\n`;
+  
+  let moveNum = 1;
+  for (let i = 0; i < analysisMoves.length; i++) {
+    const m = analysisMoves[i];
+    if (m.side === 'w') {
+      pgn += `${moveNum}. ${m.move_san || m.move_uci} `;
+    } else {
+      pgn += `${m.move_san || m.move_uci} `;
+    }
+    
+    if (m.classification) {
+      let nag = '';
+      if (m.classification === 'Brilliant') nag = ' $3';
+      else if (m.classification === 'Best') nag = ' $1';
+      else if (m.classification === 'Excellent') nag = ' $1';
+      else if (m.classification === 'Inaccuracy') nag = ' $6';
+      else if (m.classification === 'Mistake') nag = ' $2';
+      else if (m.classification === 'Blunder') nag = ' $4';
+      
+      pgn += ` {[%eval ${(m.eval_after/100).toFixed(2)}] [%classification ${m.classification}]}`;
+      if (nag) pgn += nag;
+      pgn += ' ';
+    }
+    
+    if (m.side === 'b') {
+      moveNum++;
+    }
+  }
+  
+  pgn += ` ${G?.result || '*'}`;
+  
+  const blob = new Blob([pgn], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `yourfish_game_review.pgn`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  
+  toast('PGN exported successfully!', 'info');
+}
+
+function resetAnalysisMode() {
+  if (analysisSSE) {
+    analysisSSE.close();
+    analysisSSE = null;
+  }
+  if (analysisPollTimer) {
+    clearInterval(analysisPollTimer);
+    analysisPollTimer = null;
+  }
+  clearArrows();
+  const detailPanel = document.getElementById('board-detail-panel');
+  if (detailPanel) detailPanel.style.display = 'none';
+  
+  const arrowsCanvas = document.getElementById('board-arrows');
+  if (arrowsCanvas) arrowsCanvas.style.display = 'none';
+  
+  const historyCard = document.getElementById('history-panel-card');
+  if (historyCard) historyCard.style.display = 'flex';
+  
+  const analysisCard = document.getElementById('analysis-card');
+  if (analysisCard) analysisCard.style.display = 'none';
+}
+
+// Add Left/Right arrow key navigation for analysis mode
+document.addEventListener('keydown', e => {
+  const analysisCard = document.getElementById('analysis-card');
+  if (analysisCard && analysisCard.style.display !== 'none' && analysisMoves.length > 0) {
+    if (e.key === 'ArrowLeft') {
+      if (currentAnalysisIdx > 0) {
+        navigateToMove(currentAnalysisIdx - 1);
+      }
+    } else if (e.key === 'ArrowRight') {
+      if (currentAnalysisIdx < analysisMoves.length - 1) {
+        navigateToMove(currentAnalysisIdx + 1);
+      }
+    }
   }
 });
 
