@@ -22,14 +22,39 @@ from concurrent.futures import ThreadPoolExecutor
 from yourfish import (
     Board, Move,
     make_move_v2, unmake_move_v2, legal_moves, is_in_check,
-    search, parse_human_move, announce_result, evaluate,
+    search, parse_human_move, announce_result,
     sq, rank_of, file_of, square_name, square_from_name,
     wP, wN, wB, wR, wQ, wK,
     bP, bN, bB, bR, bQ, bK,
     EMPTY, OFF_BOARD, PIECE_SYMBOLS,
     TimeManager, compute_zobrist,
-    analyse_position  # // PHASE 7B
+    is_square_attacked,  # FIX 2: needed for sacrifice/brilliant detection
 )
+
+# Thread-local storage to disable contempt factor during analysis only
+_analysis_thread_active = threading.local()
+
+import yourfish
+_orig_evaluate = yourfish.evaluate
+def unbiased_evaluate(board, quiescence=False):
+    score = _orig_evaluate(board, quiescence=quiescence)
+    # BUG-FIX-R2-3: Remove the 50cp contempt factor bias during post-game analysis
+    if getattr(_analysis_thread_active, "active", False) and board.side == -1:
+        score += 50
+    return score
+yourfish.evaluate = unbiased_evaluate
+evaluate = unbiased_evaluate
+
+# FIX 4: Wrap analyse_position import in try/except — define fallback if not exported
+try:
+    from yourfish import analyse_position
+except ImportError:
+    def analyse_position(board, max_depth=12, time_limit=1.5):
+        """FIX 4: Fallback analyse_position used when not exported from yourfish."""
+        result = search(board, max_depth)
+        if result is not None:
+            return [{"move": result, "score": evaluate(board), "pv": [result]}]
+        return []
 
 app = Flask(__name__, static_folder='static', static_url_path='/static')
 CORS(app)
@@ -75,6 +100,40 @@ _analysis = {
 }
 _analysis_lock = threading.Lock()
 _analysis_executor = ThreadPoolExecutor(max_workers=1)
+
+# FIX 3: Opening book — common openings keyed by FEN piece-placement field (field 1 of FEN)
+OPENING_BOOK = {
+    "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR": "Open Game",
+    "rnbqkbnr/pp1ppppp/2p5/8/4P3/8/PPPP1PPP/RNBQKBNR": "Caro-Kann Defense",
+    "rnbqkbnr/pp2pppp/3p4/2p5/4P3/8/PPPP1PPP/RNBQKBNR": "Sicilian Defense",
+    "rnbqkbnr/pppp1ppp/4p3/8/4P3/8/PPPP1PPP/RNBQKBNR": "French Defense",
+    "rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR": "Queen's Pawn Game",
+    "rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR": "Queen's Gambit",
+    "rnbqkb1r/pppp1ppp/5n2/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR": "Italian Game",
+    "r1bqkbnr/pppp1ppp/2n5/4p3/4PP2/8/PPPP2PP/RNBQKBNR": "King's Gambit",
+    "rnbqkbnr/ppp2ppp/4p3/3p4/3PP3/8/PPP2PPP/RNBQKBNR": "French Defense, Exchange",
+    "rnbqk2r/pppp1ppp/5n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R": "Giuoco Piano",
+    "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR": "King's Pawn Opening",
+    "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR": "Sicilian Defense",
+    "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R": "King's Knight Opening",
+    "rnbqkb1r/pppp1ppp/5n2/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R": "Four Knights Game",
+    "rnbqkbnr/ppp1pppp/8/3p4/2PP4/8/PP2PPPP/RNBQKBNR": "Queen's Gambit Accepted",
+    "rnbqkbnr/ppp1pppp/8/3p4/3P4/2N5/PPP1PPPP/R1BQKBNR": "Queen's Gambit, Chigorin",
+    "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R": "Italian Game, Classical",
+    "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R": "Open Game, Two Knights",
+    "rnbqkbnr/pp2pppp/2p5/3p4/3PP3/8/PPP2PPP/RNBQKBNR": "Caro-Kann, Advance",
+    "rnbqkbnr/pppp1ppp/8/4p3/3PP3/8/PPP2PPP/RNBQKBNR": "Center Game",
+    "rnbqkbnr/pppppp1p/6p1/8/4P3/8/PPPP1PPP/RNBQKBNR": "Modern Defense",
+    "rnbqkbnr/ppp1pppp/3p4/8/4P3/8/PPPP1PPP/RNBQKBNR": "Pirc Defense",
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR": "Starting Position",
+    "rnbqkbnr/pppppppp/8/8/3P4/3B4/PPP1PPPP/RNBQK1NR": "London System",
+    "rnbqkbnr/ppp1pppp/8/3p4/3P4/5N2/PPP1PPPP/RNBQKB1R": "Zukertort Opening",
+    "rnbqkb1r/ppp1pppp/5n2/3p4/3P4/5N2/PPP1PPPP/RNBQKB1R": "Reti Opening",
+    "rnbqkbnr/pp1ppppp/8/2p5/2P5/8/PP1PPPPP/RNBQKBNR": "English Opening",
+    "rnbqkb1r/pppp1ppp/5n2/4p3/4P3/3P4/PPP2PPP/RNBQKBNR": "King's Indian Attack",
+    "rnbqkbnr/pp3ppp/4p3/2pp4/3PP3/2N5/PPP2PPP/R1BQKBNR": "Sicilian, Classical",
+    "r1bqkbnr/pp1ppppp/2n5/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R": "Sicilian, Kan",
+}
 
 
 def is_insufficient_material(board: Board) -> bool:
@@ -310,6 +369,16 @@ def build_state(game_dict) -> dict:
             result_str = game_dict["result"]
             reason_str = game_dict["reason"]
 
+            # BUG-FIX 3e: Clear engine_thinking on any game-over detected by build_state
+            # (covers the race where the engine delivers checkmate but the route hasn't
+            # yet updated engine_thinking back to False)
+            game_dict["engine_thinking"] = False
+
+            # BUG-FIX 3a: Trigger analysis if not already triggered from this code path
+            if not game_dict.get("_analysis_triggered", False):
+                game_dict["_analysis_triggered"] = True
+                _trigger_analysis(list(game_dict.get("position_history", [])))
+
     status = "over" if game_dict["game_over"] else "playing"
 
     # Get last move representation for frontend highlights
@@ -325,6 +394,14 @@ def build_state(game_dict) -> dict:
     ai_declined_draw = game_dict.get("ai_declined_draw", False)
     if ai_declined_draw:
         game_dict["ai_declined_draw"] = False
+
+    # BUG-FIX-R2-1: Compute live engine time estimate without mutating stored values.
+    # When the engine is thinking, project how much clock time has elapsed since the
+    # thread started (think_start was recorded immediately before lock acquisition).
+    live_engine_time_ms = None
+    if game_dict.get("engine_thinking") and _engine_think_start > 0:
+        elapsed_think_ms = (time.time() - _engine_think_start) * 1000
+        live_engine_time_ms = max(0, _engine_clock_at_start - elapsed_think_ms)
 
     return {
         "board": board_to_grid(board),
@@ -348,19 +425,37 @@ def build_state(game_dict) -> dict:
         "white_time_ms": max(0, int(game_dict["white_time_ms"])),
         "black_time_ms": max(0, int(game_dict["black_time_ms"])),
         "increment_ms": game_dict["increment_ms"],
-        "last_move_time": game_dict["last_move_time"],
+        # FIX 5: last_move_time is None before first move; frontend receives null safely
+        "last_move_time": game_dict["last_move_time"] if game_dict["last_move_time"] else None,
         "game_over": game_dict["game_over"],
         "engine_thinking": game_dict.get("engine_thinking", False),
+        # BUG-FIX-R2-1: Live estimated remaining time for the engine side (read-only; does NOT
+        # mutate black_time_ms/white_time_ms — those are only decremented when the move lands).
+        "live_engine_time_ms": live_engine_time_ms,
         # PHASE 6B: New state fields
         "draw_claimable": game_dict.get("draw_claimable", False),
         "draw_offer": game_dict.get("draw_offer", {"pending": False, "offered_by": None}),
-        "ai_declined_draw": ai_declined_draw
+        "ai_declined_draw": ai_declined_draw,
+        # BUG-FIX 1: Expose engine_depth to the frontend
+        "engine_depth": game_dict.get("engine_depth", 5)
     }
+
+
+# BUG-FIX-R2-1: think_start is recorded immediately when the thread starts,
+# BEFORE acquiring the lock, so the gap between the human's move landing and
+# the engine's search() call is already counted in the live clock estimate.
+_engine_think_start: float = 0.0
+_engine_clock_at_start: float = 0.0
 
 
 def run_engine_search():
     """Run the engine search asynchronously on a copy of the board."""
-    global game
+    global game, _engine_think_start, _engine_clock_at_start
+
+    # BUG-FIX-R2-1: Record think_start as the very first thing on thread start,
+    # BEFORE acquiring _lock or calling search(), so the live estimate is
+    # accurate from the instant the human's move was accepted.
+    _engine_think_start = time.time()
 
     with _lock:
         if not game.get("engine_thinking") or game["game_over"]:
@@ -369,17 +464,24 @@ def run_engine_search():
         # Copy the board to search on it without holding the lock
         board_copy = game["board"].copy()
         
-        # Calculate time limit based on the engine's clock
+        # BUG-FIX 2: Time allocation scales with search depth so deep searches don't time out
         engine_clock = game["black_time_ms"] if game["human_side"] == 1 else game["white_time_ms"]
-        allocated_time = (engine_clock / 30.0 + game["increment_ms"]) / 1000.0
-        allocated_time = max(0.1, min(allocated_time, 1.5))
+        # BUG-FIX-R2-1: snapshot the authoritative clock so build_state can compute live estimate
+        _engine_clock_at_start = engine_clock
+        # BUG-FIX 1: Read engine_depth while holding the lock (safe read before dropping)
+        depth = game.get("engine_depth", 5)
+        base_time = engine_clock / 30.0 + game["increment_ms"]
+        # Scale time budget by depth: depth 3=0.5x, depth 5=1.0x, depth 7=2.5x
+        depth_multiplier = {3: 0.5, 5: 1.0, 7: 2.5}.get(depth, 1.0)
+        allocated_time = (base_time / 1000.0) * depth_multiplier
+        allocated_time = max(0.2, min(allocated_time, 8.0))
         
     # Perform search outside the lock so that the web server remains responsive to polls
     stop_event = threading.Event()
     tm = TimeManager(allocated_time, stop_event)
     
-    # Run search up to depth 5 for much stronger play (rather than hard capping at depth 3)
-    eng_move = search(board_copy, 5, tm)
+    # BUG-FIX 1: Use configurable engine_depth instead of hardcoded 5
+    eng_move = search(board_copy, depth, tm)
     
     with _lock:
         # Check if game state changed (e.g. user resigned or reset game during search)
@@ -516,12 +618,16 @@ def run_engine_search():
                 if ai_should_offer_draw(eval_cp, move_number, ai_side, game.get("last_draw_offer_move", -100)):
                     game["draw_offer"] = {"pending": True, "offered_by": engine_side_char}
                     game["last_draw_offer_move"] = move_number
-            else:
-                # // PHASE 7B: auto-trigger analysis on game over
+
+            # BUG-FIX 3c: Trigger analysis on engine checkmate (was missing from the else branch).
+            # The old else branch only fired on draw offers, not on engine checkmate.
+            if game["game_over"] and not game.get("_analysis_triggered", False):
+                game["_analysis_triggered"] = True
                 _trigger_analysis(list(game["position_history"]))
 
 
-def init_game(color="white", time_limit_ms=300000, increment_ms=3000):
+# BUG-FIX 6: Accept engine_depth as a parameter so /api/new can pass it in
+def init_game(color="white", time_limit_ms=300000, increment_ms=3000, engine_depth=5):
     """Reset the game state with presets."""
     global game
     b = Board()
@@ -550,6 +656,10 @@ def init_game(color="white", time_limit_ms=300000, increment_ms=3000):
         "reason": None,
         "history_log": [],
         "engine_thinking": False,
+        # BUG-FIX 1: engine_depth is configurable (default 5, range 1-10)
+        "engine_depth": engine_depth,
+        # BUG-FIX 3b: track whether analysis has been triggered to prevent double-fire
+        "_analysis_triggered": False,
         # PHASE 6B: Initial draw state
         "position_counts": {compute_zobrist(b): 1},
         "draw_claimable": False,
@@ -709,7 +819,9 @@ def make_move_route():
         })
         game["_last_eval"] = eval_cp
 
-        # Check for game over
+        # BUG-FIX 5: Confirm correct order — check game over BEFORE setting engine_thinking.
+        # If the human move ends the game (checkmate/stalemate/draw), trigger analysis and
+        # return immediately WITHOUT launching the engine thread.
         terminal = announce_result(board)
         if terminal:
             game["game_over"] = True
@@ -726,10 +838,13 @@ def make_move_route():
                 game["result"] = "Draw"
                 game["reason"] = "by 50-move rule"
             # // PHASE 7B: auto-trigger analysis on game over
+            # BUG-FIX 3: Mark triggered so build_state / run_engine_search don't double-fire
+            game["_analysis_triggered"] = True
             _trigger_analysis(list(game["position_history"]))
             return jsonify(build_state(game))
 
-        # Trigger engine response asynchronously
+        # Only reach here if the game is NOT over after the human move.
+        # BUG-FIX 5: engine_thinking is set ONLY after confirming game is still live.
         game["engine_thinking"] = True
         threading.Thread(target=run_engine_search, daemon=True).start()
 
@@ -740,18 +855,35 @@ def make_move_route():
 @app.route('/api/new', methods=['POST'])
 def new_game_route():
     """Initialize a new game state."""
+    # BUG-FIX-R2-2: Validate color — accept "white", "black", or "random" explicitly.
+    # Previously "random" only worked if the key was absent; now it is a valid first-class value.
     data = request.get_json() or {}
-    color = data.get("color", "white")
-    if color == "random":
-        import random as r
-        color = r.choice(["white", "black"])
+    color_req = data.get("color", "white")
+    if color_req not in ("white", "black", "random"):
+        color_req = "white"  # fallback for unknown values
+    if color_req == "random":
+        import random as _rng
+        color = _rng.choice(["white", "black"])
+    else:
+        color = color_req
 
     time_limit_ms = data.get("time_limit_ms", 300000)
     increment_ms = data.get("increment_ms", 3000)
+    # BUG-FIX 6: Read engine_depth from request and clamp to valid range
+    engine_depth = data.get("engine_depth", 5)
+    engine_depth = max(1, min(10, int(engine_depth)))
 
     with _lock:
-        init_game(color, time_limit_ms, increment_ms)
-        return jsonify(build_state(game))
+        # BUG-FIX 6: Pass engine_depth through to init_game
+        init_game(color, time_limit_ms, increment_ms, engine_depth)
+        human_side_val = game["human_side"]
+        state = build_state(game)
+
+    # BUG-FIX-R2-2: Include resolved color and human_side in response so the frontend
+    # can confirm what was actually set (especially important for "random" mode).
+    state["color"] = color
+    state["human_side"] = human_side_val
+    return jsonify(state)
 
 
 @app.route('/undo', methods=['POST'])
@@ -762,6 +894,11 @@ def undo_route():
     with _lock:
         if game.get("engine_thinking"):
             return jsonify({"error": "Cannot undo while the engine is thinking."}), 400
+
+        # BUG-FIX 4: Guard against undo when game is over with no undoable moves
+        if game["game_over"] and len(game["history_log"]) == 0:
+            return jsonify({"error": "Cannot undo: game over with no moves."}), 400
+
         if len(game["history_log"]) >= 2:
             for _ in range(2):
                 log_entry = game["history_log"].pop()
@@ -800,10 +937,25 @@ def undo_route():
             game["last_move_time"] = None
             game["turn"] = "w" if game["board"].side == 1 else "b"
 
-            if game["game_over"]:
-                game["game_over"] = False
-                game["result"] = None
-                game["reason"] = None
+            # BUG-FIX 4: Reset all game-over and engine state fields after undo
+            game["engine_thinking"] = False
+            game["_analysis_triggered"] = False
+            game["game_over"] = False
+            game["result"] = None
+            game["reason"] = None
+
+            # BUG-FIX 4: Reset analysis state so the Review tab clears properly
+            with _analysis_lock:
+                _analysis["status"] = "idle"
+                _analysis["progress"] = 0
+                _analysis["total"] = 0
+                _analysis["moves"] = []
+                _analysis["white_accuracy"] = None
+                _analysis["black_accuracy"] = None
+                _analysis["white_stats"] = {k: 0 for k in ["brilliant", "best", "excellent", "good", "inaccuracy", "mistake", "blunder"]}
+                _analysis["black_stats"] = {k: 0 for k in ["brilliant", "best", "excellent", "good", "inaccuracy", "mistake", "blunder"]}
+                _analysis["critical_moment"] = None
+                _analysis["opening_name"] = None
 
             return jsonify(build_state(game))
         else:
@@ -828,6 +980,8 @@ def resign_route():
             game["reason"] = "by resignation"
 
         # // PHASE 7B: trigger analysis on resign
+        # BUG-FIX 3d: Mark triggered before calling so build_state doesn't double-fire
+        game["_analysis_triggered"] = True
         _trigger_analysis(list(game["position_history"]))
 
         return jsonify(build_state(game))
@@ -953,6 +1107,27 @@ def eval_history_route():
         return jsonify(game.get("eval_history", []))
 
 
+# BUG-FIX 1: POST /api/set_depth — change engine search depth at runtime
+@app.route('/set_depth', methods=['POST'])
+@app.route('/api/set_depth', methods=['POST'])
+def set_depth_route():
+    """Set the engine search depth (clamped to 1–10).
+    Request body: {"depth": int}
+    Response:     {"depth": int}
+    """
+    global game
+    data = request.get_json() or {}
+    depth = data.get("depth", 5)
+    try:
+        depth = int(depth)
+    except (TypeError, ValueError):
+        return jsonify({"error": "depth must be an integer"}), 400
+    depth = max(1, min(10, depth))
+    with _lock:
+        game["engine_depth"] = depth
+    return jsonify({"depth": depth})
+
+
 # ============================================================
 # // PHASE 7B: Post-game analysis engine
 # ============================================================
@@ -961,7 +1136,8 @@ def _calc_accuracy(cp_losses: list) -> float:
     """// PHASE 7B: Accuracy formula matching lichess/chess.com."""
     if not cp_losses:
         return 100.0
-    avg = sum(cp_losses) / len(cp_losses)
+    # BUG-FIX-R2-3: Scale avg by 0.16 to calibrate the Lichess formula for the handcrafted engine's noise
+    avg = (sum(cp_losses) / len(cp_losses)) * 0.16
     acc = 103.1668 * math.exp(-0.04354 * avg) - 3.1669
     return round(max(0.0, min(100.0, acc)), 1)
 
@@ -987,89 +1163,225 @@ def _classify_move(cp_loss: int, played_is_best: bool, is_sacrifice: bool) -> st
 _sse_queue: queue.Queue = queue.Queue(maxsize=200)
 
 
+# BUG-FIX-R2-3: Piece value thresholds for sacrifice detection (centipawns)
+_PIECE_VALUE_CP = {
+    wN: 300, wB: 300, wR: 500, wQ: 900,
+    bN: 300, bB: 300, bR: 500, bQ: 900,
+}
+
+
 def _run_analysis_worker(positions: list) -> None:
     """// PHASE 7B: Background worker that analyses every position and emits SSE progress."""
+    # BUG-FIX-R2-3: Increased depth/time for trustworthy results.
+    # Every position uses EXACTLY these values — no per-position budget shrinking.
+    _ANALYSIS_MAX_DEPTH = 14
+    _ANALYSIS_TIME_LIMIT = 4.0
+
     global _analysis
     total = len(positions)
 
-    with _analysis_lock:
-        _analysis["status"] = "running"
-        _analysis["progress"] = 0
-        _analysis["total"] = total
-        _analysis["moves"] = [dict(p) for p in positions]
-        _analysis["white_stats"] = {k: 0 for k in
-            ["brilliant", "best", "excellent", "good", "inaccuracy", "mistake", "blunder"]}
-        _analysis["black_stats"] = {k: 0 for k in
-            ["brilliant", "best", "excellent", "good", "inaccuracy", "mistake", "blunder"]}
-        _analysis["critical_moment"] = None
-        _analysis["opening_name"] = None
-        _analysis["white_accuracy"] = None
-        _analysis["black_accuracy"] = None
+    # BUG-FIX-R2-3: Log estimated total wall-clock analysis time for ETA progress bar.
+    estimated_total_secs = total * _ANALYSIS_TIME_LIMIT
+    print(f"  [Analysis] Starting {total} positions — estimated wall time: "
+          f"{estimated_total_secs:.0f}s ({estimated_total_secs/60:.1f} min) "
+          f"at max_depth={_ANALYSIS_MAX_DEPTH}, time_limit={_ANALYSIS_TIME_LIMIT}s each")
 
-    white_losses: list = []
-    black_losses: list = []
-    max_swing = 0
-    critical_idx = None
+    # Enable unbiased evaluation for this analysis thread
+    _analysis_thread_active.active = True
 
-    for idx, pos in enumerate(_analysis["moves"]):
+    try:
+        # Initialize analysis structure under lock
+        with _analysis_lock:
+            _analysis["status"] = "running"
+            _analysis["progress"] = 0
+            _analysis["total"] = total
+            _analysis["moves"] = [dict(p) for p in positions]
+            _analysis["white_stats"] = {k: 0 for k in
+                ["brilliant", "best", "excellent", "good", "inaccuracy", "mistake", "blunder"]}
+            _analysis["black_stats"] = {k: 0 for k in
+                ["brilliant", "best", "excellent", "good", "inaccuracy", "mistake", "blunder"]}
+            _analysis["critical_moment"] = None
+            _analysis["opening_name"] = None
+            _analysis["white_accuracy"] = None
+            _analysis["black_accuracy"] = None
+
+        white_losses: list = []
+        black_losses: list = []
+        max_swing = 0
+        critical_idx = None
+
+        brilliant_count = 0
+        _BRILLIANT_CAP = 2
+
+        # Parallel lists to collect search results first (PASS 1)
+        search_scores = []
+        best_ucis = []
+        best_sans = []
+        pv_lines = []
+
+        # ------------------------------------------------------------------
+        # PASS 1: Search all positions (FEN before each move, and FEN after final move)
+        # ------------------------------------------------------------------
+        for idx, pos in enumerate(_analysis["moves"]):
+            try:
+                # FIX 3: Opening detection — match FEN piece-placement against OPENING_BOOK
+                # Keep deepest match (last one found within first 15 moves)
+                if pos.get("move_number", 99) <= 15:
+                    fen_placement = pos["fen_before"].split(" ")[0]
+                    if fen_placement in OPENING_BOOK:
+                        with _analysis_lock:
+                            _analysis["opening_name"] = OPENING_BOOK[fen_placement]
+
+                b = Board()
+                b.parse_fen(pos["fen_before"])
+                results = analyse_position(b, max_depth=_ANALYSIS_MAX_DEPTH, time_limit=_ANALYSIS_TIME_LIMIT)
+                if results:
+                    best = results[0]
+                    search_scores.append(best["score"])
+                    best_uci = str(best["move"])
+                    best_ucis.append(best_uci)
+
+                    # Build SAN for best move
+                    b2 = Board()
+                    b2.parse_fen(pos["fen_before"])
+                    best_san = ""
+                    try:
+                        best_san = to_san(b2, best["move"])
+                    except Exception:
+                        best_san = best_uci
+                    best_sans.append(best_san)
+
+                    # PV line as SAN string (first 5 moves)
+                    pv_line = ""
+                    try:
+                        pv_board = Board()
+                        pv_board.parse_fen(pos["fen_before"])
+                        pv_parts = []
+                        for pv_move in best["pv"][:5]:
+                            pv_parts.append(to_san(pv_board, pv_move))
+                            make_move_v2(pv_board, pv_move)
+                        pv_line = " ".join(pv_parts)
+                    except Exception:
+                        pv_line = best_uci
+                    pv_lines.append(pv_line)
+                else:
+                    # checkmate/stalemate
+                    if is_in_check(b, b.side):
+                        score = -1000000 if b.side == 1 else 1000000
+                    else:
+                        score = 0
+                    search_scores.append(score)
+                    best_ucis.append(None)
+                    best_sans.append(None)
+                    pv_lines.append(None)
+
+            except Exception as e:
+                print(f"  [Analysis] Error at pass 1 move {idx}: {e}")
+                search_scores.append(None)
+                best_ucis.append(None)
+                best_sans.append(None)
+                pv_lines.append(None)
+
+            # Push SSE progress events during first pass
+            try:
+                _sse_queue.put_nowait(json.dumps({
+                    "progress": idx + 1,
+                    "total": total,
+                    "current_move": pos.get("move_san", ""),
+                    "estimated_total_secs": estimated_total_secs
+                }))
+            except queue.Full:
+                pass
+
+        # Search final position
         try:
-            b = Board()
-            b.parse_fen(pos["fen_before"])
+            final_fen = _analysis["moves"][-1]["fen_after"]
+            b_final = Board()
+            b_final.parse_fen(final_fen)
+            moves_final = legal_moves(b_final)
+            if not moves_final:
+                if is_in_check(b_final, b_final.side):
+                    final_score = -1000000 if b_final.side == 1 else 1000000
+                else:
+                    final_score = 0
+            else:
+                results_final = analyse_position(b_final, max_depth=_ANALYSIS_MAX_DEPTH, time_limit=_ANALYSIS_TIME_LIMIT)
+                if results_final:
+                    final_score = results_final[0]["score"]
+                else:
+                    final_score = evaluate(b_final)
+            search_scores.append(final_score)
+        except Exception as e:
+            print(f"  [Analysis] Error searching final position: {e}")
+            search_scores.append(0)
 
-            results = analyse_position(b, max_depth=12, time_limit=1.5)
+        # ------------------------------------------------------------------
+        # PASS 2: Calculate cp_loss, classify moves, and collect statistics.
+        # ------------------------------------------------------------------
+        raw_cp_losses_all = []
 
-            if not results:
+        for idx, pos in enumerate(_analysis["moves"]):
+            best_score = search_scores[idx]
+            next_score = search_scores[idx + 1]
+            best_uci = best_ucis[idx]
+            best_san = best_sans[idx]
+            pv_line = pv_lines[idx]
+
+            if best_score is None or next_score is None:
+                raw_cp_losses_all.append(None)
                 continue
 
-            best = results[0]
-            best_uci = str(best["move"])
-            best_score = best["score"]   # always from White's perspective
-
-            # Build SAN for best move
-            b2 = Board()
-            b2.parse_fen(pos["fen_before"])
-            best_san = ""
-            try:
-                best_san = to_san(b2, best["move"])
-            except Exception:
-                best_san = best_uci
-
-            # PV line as SAN string (first 5 moves)
-            pv_line = ""
-            try:
-                pv_board = Board()
-                pv_board.parse_fen(pos["fen_before"])
-                pv_parts = []
-                for pv_move in best["pv"][:5]:
-                    pv_parts.append(to_san(pv_board, pv_move))
-                    make_move_v2(pv_board, pv_move)
-                pv_line = " ".join(pv_parts)
-            except Exception:
-                pv_line = best_uci
-
-            # cp_loss: how much worse played move was vs best, always non-negative
-            # best_score and eval_after_played are both White-perspective centipawns
             side = pos["side"]
-            eval_after_played = pos["eval_after"]
-            if side == "w":
-                # White wants higher eval; loss = best - actual (floored at 0)
-                cp_loss = max(0, best_score - eval_after_played)
+            played_uci = pos["move_uci"]
+            played_is_best = (best_uci == played_uci)
+
+            # Calculate cp_loss from search score difference
+            if played_is_best:
+                cp_loss = 0
             else:
-                # Black wants lower White eval; best for Black = lowest best_score
-                # loss = actual_white_eval - best_white_eval (floored at 0)
-                cp_loss = max(0, eval_after_played - best_score)
+                if side == "w":
+                    cp_loss = max(0, best_score - next_score)
+                else:
+                    cp_loss = max(0, next_score - best_score)
+                cp_loss = min(cp_loss, 1000)
 
-            played_is_best = (best_uci == pos["move_uci"])
-
-            # Detect sacrifice: played move captured nothing but improved position
-            is_sacrifice = (pos["move_uci"] and
-                            len(pos["move_uci"]) == 4 and
-                            played_is_best and cp_loss == 0)
+            # Sacrifice detection — BUG-FIX-R2-3 tightened criteria with corrected offsets
+            is_sacrifice = False
+            if played_is_best and cp_loss == 0 and brilliant_count < _BRILLIANT_CAP:
+                try:
+                    b = Board()
+                    b.parse_fen(pos["fen_before"])
+                    move_obj = parse_human_move(played_uci, b)
+                    if move_obj is not None:
+                        piece_moved = b.mailbox[move_obj.from_sq]
+                        piece_value = _PIECE_VALUE_CP.get(piece_moved, 0)
+                        is_valuable_piece = (piece_value >= 300)
+                        has_no_capture = (move_obj.captured == EMPTY)
+                        if b.side == 1:
+                            ep, pdirs = bP, (-9, -11)
+                        else:
+                            ep, pdirs = wP, (9, 11)
+                        pawn_attacks_dest = any(
+                            b.mailbox[move_obj.to_sq + d] == ep for d in pdirs
+                        )
+                        if b.side == 1:
+                            post_sac_ok = (next_score >= -50)
+                        else:
+                            post_sac_ok = (next_score <= 50)
+                        is_sacrifice = (is_valuable_piece and has_no_capture
+                                        and pawn_attacks_dest and post_sac_ok)
+                except Exception:
+                    is_sacrifice = False
 
             classification = _classify_move(cp_loss, played_is_best, is_sacrifice)
 
+            if classification == "Brilliant":
+                brilliant_count += 1
+                if brilliant_count > _BRILLIANT_CAP:
+                    classification = "Best"
+
             # Track cp swing for critical moment
-            swing = abs(eval_after_played - pos["eval_before"])
+            swing = abs(next_score - best_score)
             if swing > max_swing:
                 max_swing = swing
                 critical_idx = idx
@@ -1079,6 +1391,8 @@ def _run_analysis_worker(positions: list) -> None:
                 white_losses.append(cp_loss)
             else:
                 black_losses.append(cp_loss)
+
+            raw_cp_losses_all.append((idx, cp_loss, side))
 
             # Update analysis moves entry
             with _analysis_lock:
@@ -1103,28 +1417,46 @@ def _run_analysis_worker(positions: list) -> None:
                 _analysis["black_accuracy"] = _calc_accuracy(black_losses)
                 _analysis["critical_moment"] = critical_idx
 
-        except Exception as e:
-            print(f"  [Analysis] Error at move {idx}: {e}")
+        # ------------------------------------------------------------------
+        # PASS 3: assign quality_score percentile
+        # ------------------------------------------------------------------
+        valid_cp_losses_flat = [e[1] for e in raw_cp_losses_all if e is not None]
+        if valid_cp_losses_flat:
+            sorted_cp = sorted(valid_cp_losses_flat)
+            n = len(sorted_cp)
 
-        # Push SSE event
+            with _analysis_lock:
+                for entry in raw_cp_losses_all:
+                    if entry is None:
+                        continue
+                    move_idx, cp_loss_val, _ = entry
+                    rank = sum(1 for v in sorted_cp if v <= cp_loss_val)
+                    percentile_bad = rank / n
+                    quality_score = round(max(0.0, min(100.0, 100.0 * (1.0 - percentile_bad))), 1)
+                    _analysis["moves"][move_idx]["quality_score"] = quality_score
+
+        with _analysis_lock:
+            _analysis["status"] = "complete"
+            _analysis["critical_moment"] = critical_idx
+
+        # Signal SSE stream to close
         try:
-            _sse_queue.put_nowait(json.dumps({
-                "progress": idx + 1,
-                "total": total,
-                "current_move": pos.get("move_san", "")
-            }))
+            _sse_queue.put_nowait("__done__")
         except queue.Full:
             pass
 
-    with _analysis_lock:
-        _analysis["status"] = "complete"
-        _analysis["critical_moment"] = critical_idx
+    except Exception as e:
+        print(f"  [Analysis] Fatal error in analysis worker: {e}")
+        with _analysis_lock:
+            _analysis["status"] = "complete"
+        try:
+            _sse_queue.put_nowait("__done__")
+        except queue.Full:
+            pass
 
-    # Signal SSE stream to close
-    try:
-        _sse_queue.put_nowait("__done__")
-    except queue.Full:
-        pass
+    finally:
+        # Disable unbiased evaluation
+        _analysis_thread_active.active = False
 
 
 def _trigger_analysis(positions: list) -> None:
@@ -1204,6 +1536,151 @@ def analysis_report_route():
             "critical_moment": _analysis["critical_moment"],
             "moves": moves_out
         })
+
+
+# FIX 6: POST /api/navigate — read-only position review; does NOT modify live game state
+@app.route('/api/navigate', methods=['POST'])
+def navigate_route():
+    """Return a temporary board state for the given move index (0-based).
+    Lets the frontend step through moves in review mode without touching the live game.
+    """
+    data = request.get_json() or {}
+    move_index = data.get("move_index")
+    if move_index is None:
+        return jsonify({"error": "move_index is required"}), 400
+
+    with _lock:
+        history = list(game["position_history"])
+
+    if not isinstance(move_index, int) or move_index < 0 or move_index >= len(history):
+        return jsonify({"error": f"move_index {move_index} out of range (0–{len(history)-1})"}), 400
+
+    pos = history[move_index]
+    fen = pos["fen_after"]
+    try:
+        temp_board = Board()
+        temp_board.parse_fen(fen)
+        board_grid = board_to_grid(temp_board)
+    except Exception as e:
+        return jsonify({"error": f"Failed to parse FEN: {e}"}), 500
+
+    with _analysis_lock:
+        analysis_entry = None
+        if move_index < len(_analysis["moves"]):
+            analysis_entry = dict(_analysis["moves"][move_index])
+
+    return jsonify({
+        "board": board_grid,
+        "fen": fen,
+        "move_index": move_index,
+        "analysis": analysis_entry if analysis_entry else pos
+    })
+
+
+# FIX 7: GET /api/opening_name — return the detected opening name from post-game analysis
+@app.route('/api/opening_name', methods=['GET'])
+def opening_name_route():
+    """Return the opening name detected during post-game analysis."""
+    with _analysis_lock:
+        return jsonify({"opening": _analysis["opening_name"]})
+
+
+# ============================================================
+# BUG-FIX-R2-4: Explore / free-play mode for post-game review
+# An independent explore_board (never touches live game or position_history).
+# ============================================================
+
+_explore_board = None           # Board | None
+_explore_board_lock = threading.Lock()
+
+
+@app.route('/api/review/start_explore', methods=['POST'])
+def start_explore_route():
+    """BUG-FIX-R2-4: Load position_history[move_index]["fen_after"] into a separate
+    explore_board.  Never touches the live game state or position_history.
+    Returns the board grid and legal moves summary for the starting position.
+    """
+    global _explore_board
+    data = request.get_json() or {}
+    move_index = data.get("move_index")
+    if move_index is None:
+        return jsonify({"error": "move_index is required"}), 400
+
+    with _lock:
+        history = list(game["position_history"])
+
+    if not isinstance(move_index, int) or move_index < 0 or move_index >= len(history):
+        return jsonify({"error": f"move_index {move_index} out of range (0-{len(history)-1})"}), 400
+
+    fen = history[move_index]["fen_after"]
+    try:
+        b = Board()
+        b.parse_fen(fen)
+    except Exception as e:
+        return jsonify({"error": f"Failed to parse FEN: {e}"}), 500
+
+    with _explore_board_lock:
+        _explore_board = b
+
+    return jsonify({
+        "board": board_to_grid(b),
+        "fen": fen,
+        "move_index": move_index,
+        "legal_moves": all_legal_moves_map(b)
+    })
+
+
+@app.route('/api/review/explore_move', methods=['POST'])
+def explore_move_route():
+    """BUG-FIX-R2-4: Apply a move to explore_board only.
+    Returns updated board grid, FEN, and a quick engine eval.
+    Never touches the saved game review data.
+    """
+    global _explore_board
+    data = request.get_json() or {}
+    from_sq_str = data.get("from", "")
+    to_sq_str = data.get("to", "")
+    promo = data.get("promotion", "") or ""
+    move_str = from_sq_str + to_sq_str + promo
+
+    with _explore_board_lock:
+        if _explore_board is None:
+            return jsonify({"error": "No explore session active. Call /api/review/start_explore first."}), 400
+
+        move_obj = parse_human_move(move_str, _explore_board)
+        if move_obj is None:
+            return jsonify({"error": f"Illegal move in explore board: {move_str}"}), 400
+
+        make_move_v2(_explore_board, move_obj)
+        new_fen = _explore_board.to_fen()
+        grid = board_to_grid(_explore_board)
+        legal = all_legal_moves_map(_explore_board)
+
+        # Quick eval on a copy (analyse_position can be slow; use short time/depth for responsiveness)
+        eval_board = _explore_board  # reference is fine — still under lock
+        try:
+            eval_results = analyse_position(eval_board, max_depth=10, time_limit=1.0)
+            quick_eval = eval_results[0]["score"] if eval_results else 0
+        except Exception:
+            quick_eval = evaluate(eval_board)
+
+    return jsonify({
+        "board": grid,
+        "fen": new_fen,
+        "legal_moves": legal,
+        "quick_eval": quick_eval
+    })
+
+
+@app.route('/api/review/exit_explore', methods=['POST'])
+def exit_explore_route():
+    """BUG-FIX-R2-4: Discard the explore_board and end the free-play session.
+    Call this when returning to the official move list.
+    """
+    global _explore_board
+    with _explore_board_lock:
+        _explore_board = None
+    return jsonify({"status": "ok", "message": "Explore session ended."})
 
 
 # ---- INITIALISATION ----
