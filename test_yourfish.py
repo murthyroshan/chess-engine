@@ -1,13 +1,17 @@
-"""Automated tests for YourFish chess engine."""
+"""Automated tests for YourFish chess engine.
+
+Run directly:  python test_yourfish.py
+Exits non-zero if any check fails.
+"""
 import sys
 import io
 
-# Force UTF-8 so symbols print cleanly
+# Force UTF-8 so the board symbols print cleanly on every platform.
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8',
                               errors='replace', line_buffering=True)
 
 from yourfish import (
-    Board, Move, EMPTY, wP, wN, wB, wR, wQ, wK,
+    Board, Move, SearchState, EMPTY, wP, wN, wB, wR, wQ, wK,
     bP, bN, bB, bR, bQ, bK,
     make_move, unmake_move, legal_moves, is_in_check,
     evaluate, search, parse_human_move,
@@ -17,6 +21,7 @@ from yourfish import (
 PASS = 0
 FAIL = 0
 
+
 def check(name, cond, detail=""):
     global PASS, FAIL
     if cond:
@@ -25,6 +30,7 @@ def check(name, cond, detail=""):
     else:
         print(f"  FAIL: {name}  {detail}")
         FAIL += 1
+
 
 START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
@@ -38,14 +44,13 @@ check("FEN round-trip", b.to_fen() == START_FEN, b.to_fen())
 check("Side to move: White", b.side == 1)
 check("Castling all true", all(b.castling))
 check("EP square None", b.ep_square is None)
-
 b.display()
 
 # ----------------------------------------------------------------
 print("-- Square helpers --")
-check("sq(1,4) = e1", square_name(sq(1,4)) == "e1")
-check("sq(8,4) = e8", square_name(sq(8,4)) == "e8")
-check("square_from_name e4", square_from_name("e4") == sq(4,4))
+check("sq(1,4) = e1", square_name(sq(1, 4)) == "e1")
+check("sq(8,4) = e8", square_name(sq(8, 4)) == "e8")
+check("square_from_name e4", square_from_name("e4") == sq(4, 4))
 
 # ----------------------------------------------------------------
 print("-- Move generation --")
@@ -100,7 +105,7 @@ for cm in castle_moves:
 
 # ----------------------------------------------------------------
 print("-- Checkmate detection --")
-# Scholars mate
+# Scholar's mate
 b6 = Board()
 b6.parse_fen(START_FEN)
 for mv_str in ["e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "a7a6", "h5f7"]:
@@ -120,26 +125,49 @@ check("Stalemate: 0 legal moves", len(lm7) == 0, str(len(lm7)))
 check("Stalemate: not in check", not is_in_check(b7, b7.side))
 
 # ----------------------------------------------------------------
-print("-- Search depth 3 --")
+print("-- is_in_check: no king on board --")
+b_nk = Board()
+b_nk.parse_fen("8/8/8/8/8/8/8/8 w - - 0 1")
+check("No king is not in check", not is_in_check(b_nk, 1))
+
+# ----------------------------------------------------------------
+print("-- Search depth 3 (with SearchState) --")
 b8 = Board()
 b8.parse_fen(START_FEN)
 mv_e4 = parse_human_move("e2e4", b8)
 make_move(b8, mv_e4)
-best3 = search(b8, 3)
+state = SearchState()
+best3 = search(b8, 3, state=state)
 check("Depth-3 search returns a move", best3 is not None, str(best3))
 if best3:
+    fen8 = b8.to_fen()
     make_move(b8, best3)
     unmake_move(b8, best3)
-    check("Depth-3 move make/unmake ok", b8.to_fen() == b8.to_fen())
+    check("Depth-3 move make/unmake ok", b8.to_fen() == fen8)
 
 # ----------------------------------------------------------------
-print("-- Search depth 4 --")
+print("-- Search depth 4 (with SearchState) --")
 b9 = Board()
 b9.parse_fen(START_FEN)
 mv_e4 = parse_human_move("e2e4", b9)
 make_move(b9, mv_e4)
-best4 = search(b9, 4)
+state2 = SearchState()
+best4 = search(b9, 4, state=state2)
 check("Depth-4 search returns a move", best4 is not None, str(best4))
+
+# ----------------------------------------------------------------
+print("-- SearchState isolation --")
+s1 = SearchState()
+s2 = SearchState()
+check("Separate SearchState instances", s1 is not s2)
+check("Independent TT dicts", s1.tt is not s2.tt)
+b10 = Board()
+b10.parse_fen(START_FEN)
+mv_d4 = parse_human_move("d2d4", b10)
+make_move(b10, mv_d4)
+m1 = search(b10, 3, state=s1)
+m2 = search(b10, 3, state=s2)
+check("Both states produce a move", m1 is not None and m2 is not None)
 
 # ----------------------------------------------------------------
 print()
