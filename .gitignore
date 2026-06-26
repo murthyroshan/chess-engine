@@ -70,3 +70,6 @@ desktop.ini
 weights_epoch*.npy
 test_data.csv
 scratch/
+
+# A/B baseline copy (transient)
+yourfish_base.py

@@ -1,120 +1,131 @@
 # ♟️ YourFish
 
-A chess engine written **entirely from scratch in pure Python** — no chess libraries, no external dependencies for the core engine. Designed to be a learning project that grows from a simple terminal game into a full chess platform.
+A chess engine and full game platform written **from scratch in Python** — no chess
+libraries. The core engine is pure standard library; the browser app and NNUE
+trainer add only Flask and numpy. It grows from a terminal game into a Lichess-styled
+web app with a chess.com-style post-game review.
 
 ---
 
 ## 🚀 Features
 
 ### Engine (`yourfish.py`)
-- **10×12 mailbox** board representation
-- Complete legal move generation for all pieces (castling, en passant, promotion)
-- **Alpha-beta pruning** with iterative deepening
-- **Zobrist hashing** + transposition table
-- **Quiescence search** to avoid the horizon effect
-- **Killer move** heuristic + **history heuristic**
-- **MVV-LVA** capture ordering
-- **Null move pruning** (R=2)
-- **Late Move Reductions (LMR)**
-- **Aspiration windows**
-- **Futility pruning**
-- **Piece-square tables** (separate middlegame & endgame)
-- **Pawn structure** evaluation (doubled, isolated, backward, passed pawns)
-- **King safety** (pawn shield, open file penalties)
-- **Mobility** scoring, bishop pair bonus, rook on open file
-- Tapered **game phase** evaluation (smooth MG→EG blend)
-- **Opening book** with common responses to 1.e4 / 1.d4 / 1.Nf3
-- **UCI protocol** — works in Arena, Cutechess, Fritz, or any UCI GUI
-- **Time management** (`TimeManager` class)
+- **10×12 mailbox** board; full legal move generation (castling, en passant, promotion)
+- **Alpha-beta** + **iterative deepening** + **aspiration windows**
+- **Zobrist hashing** + **transposition table** (bounded with eviction)
+- **Quiescence search** with **Static Exchange Evaluation (SEE)** pruning of losing captures
+- **Null-move pruning**, **Late Move Reductions**, **futility pruning**
+- **Killer** + **history** heuristics, **MVV-LVA** capture ordering
+- Tapered evaluation: **piece-square tables** (MG/EG), **pawn structure** (doubled,
+  isolated, backward, passed), **king safety**, **mobility**, **bishop pair**, **rooks on open files**
+- **Opening book** for common 1.e4 / 1.d4 / 1.Nf3 lines
+- **Optional NNUE** evaluation (HalfKP, opt-in via `--nnue weights.npy`), with automatic
+  fallback to the handcrafted eval
+- **UCI protocol** — drops into Arena, Cutechess, Banksia, or any UCI GUI
+- Thread-safe `SearchState` so live play and background analysis never share state
 
-### Server (`server.py`)
-- Lightweight HTTP server (Python stdlib — no Flask required)
-- REST API for game state, moves, engine moves, resign, draw
-- Eval history tracking for every move
+### Web app (`server.py` + `static/index.html`)
+Flask backend (`pip install flask flask-cors`) driving a single-file, dependency-free frontend:
+- Click-to-move board with legal-move dots, last-move highlight, check glow
+- **Animated piece movement**, two-tone pieces, chess.com-green board
+- Timed play (bullet/blitz/rapid + Fischer increment), flag-on-time, captured material
+- **All draw rules**: threefold/fivefold repetition, 50/75-move, insufficient material,
+  plus human/AI draw **offers**
+- Live **eval bar** + post-match **evaluation graph**
+- **Game Review (chess.com-style):** per-player accuracy, move classifications
+  (Brilliant · Great · Best · Excellent · Good · Book · Inaccuracy · Mistake · Miss · Blunder),
+  estimated game rating, opening/middlegame/endgame ratings, best-move arrows, and
+  move-by-move navigation with an Explore mode
+- Analysis is **pre-computed during your turn** (engine idle) so the report is near-instant,
+  with SSE progress streaming
 
-### Frontend (`static/index.html`)
-- Browser-based chess UI
-- Click-to-move with legal move highlighting
-- Last move highlight, check indicator
-- Move history panel
-- Eval bar
+### Training (`nnue_train.py`)
+Self-play data generation → from-scratch NNUE training in numpy (manual backprop + Adam).
+
+### Tooling
+- **`ab_harness.py`** — UCI self-play A/B strength tester: pits any two engine commands
+  (git revisions, NNUE vs handcrafted, two depths) and reports score, Elo ± 95% CI, and LOS
+- **`test_yourfish.py`** — engine unit tests (board, movegen, SEE, search, …)
+- **`SKILL.md`** — contribution rules for keeping the codebase clean and changes non-breaking
 
 ---
 
 ## 📦 Installation
 
-No external packages are needed for the core engine or server.
-
 ```bash
-# Clone the repo
 git clone https://github.com/murthyroshan/chess-engine.git
-cd yourfish
-
-# Run the web server (opens browser automatically)
-python server.py
+cd chess-engine
 ```
 
-For future phases, additional packages will be needed:
-
-| Feature | Package |
-|---------|---------|
-| NNUE training | `numpy` |
-| Flask-based server | `flask flask-cors` |
-| Online multiplayer | `flask-sock` |
-| Screen capture (Lens) | `mss Pillow opencv-python numpy` |
-| Lichess bot | `requests` |
+| What you want to run | Install |
+|----------------------|---------|
+| Terminal / UCI engine | nothing (pure stdlib) |
+| Browser web app | `pip install flask flask-cors` |
+| NNUE training / `--nnue` | `pip install numpy` |
 
 ---
 
 ## 🎮 Usage
 
-### Play in the browser
 ```bash
+# Play in the browser (opens http://127.0.0.1:8765 automatically)
 python server.py
-# Opens http://127.0.0.1:8765 automatically
-```
 
-### Play in the terminal
-```bash
-python yourfish.py
-# Type moves like: e2e4
-```
+# Play in the terminal
+python yourfish.py            # type moves like: e2e4
 
-### Use as a UCI engine (in Arena, Cutechess, etc.)
-```bash
+# Run as a UCI engine
 python yourfish.py uci
+
+# Run the engine with a trained NNUE network
+python yourfish.py uci --nnue weights.npy
+```
+
+### Generate data & train an NNUE
+```bash
+python nnue_train.py --generate --games 200 --depth 4   # self-play -> training_data.csv
+python nnue_train.py --train --epochs 5 --batch-size 256 # -> weights.npy
+```
+
+### Measure an engine change (A/B)
+```bash
+# Sanity: a deeper engine should win
+python ab_harness.py --games 40 --depth 4 --b-depth 3
+
+# Did my change help? (keep a baseline copy of the old engine first)
+python ab_harness.py --games 60 --depth 4 \
+  --a "python yourfish.py uci" --b "python yourfish_base.py uci"
+```
+
+### Run tests
+```bash
+python test_yourfish.py     # prints "=== Results: N passed, 0 failed ==="
 ```
 
 ---
 
-## 🗂️ File Structure
+## 🗂️ File structure
 
 ```
-yourfish/
-├── yourfish.py          # Core chess engine (all search & eval)
-├── server.py            # HTTP backend serving the browser UI
+chess-engine/
+├── yourfish.py          # Core engine — search, eval, SEE, NNUE, UCI
+├── server.py            # Flask backend: game, clocks, draws, analysis pipeline
 ├── static/
-│   └── index.html       # Single-file browser frontend
+│   └── index.html       # Single-file browser frontend (board, review, graphs)
+├── nnue_train.py        # NNUE self-play data generation + training (numpy)
+├── ab_harness.py        # Self-play A/B strength tester (UCI, Elo + CI)
 ├── test_yourfish.py     # Engine unit tests
+├── SKILL.md             # Contribution rules
 │
-│   ── Future phases ──
-├── nnue_train.py        # NNUE self-play training (Phase 5)
-├── lens_capture.py      # Screen capture (Phase 9)
-├── lens_vision.py       # Piece recognition (Phase 9)
-├── lens_state.py        # Lens runtime state (Phase 9)
-├── train_vision.py      # CNN vision training (Phase 10)
-├── lichess_bot.py       # Lichess bot integration (Phase 11)
-│
-│   ── Auto-generated (not committed) ──
-├── weights.npy          # NNUE weights
-├── piece_classifier.npy # CNN vision weights
-├── lens_config.json     # Screen region config
-└── lichess_token.txt    # API token (keep private!)
+│   ── Not committed (generated / private) ──
+├── weights*.npy         # NNUE weights
+├── training_data.csv    # Self-play training data
+└── yourfish_base.py     # Transient baseline copy used by A/B runs
 ```
 
 ---
 
-## 🏗️ Build Phases
+## 🏗️ Build phases
 
 | Phase | Feature | Status |
 |-------|---------|--------|
@@ -122,23 +133,19 @@ yourfish/
 | 2 | Alpha-beta, transposition table, quiescence | ✅ Done |
 | 3 | Piece-square tables, pawn structure, king safety | ✅ Done |
 | 4 | UCI protocol, null move, LMR, opening book | ✅ Done |
-| 5 | NNUE neural network evaluation | ⬜ Todo |
-| 6 | Browser UI with timers | ⬜ Todo |
-| 6B | All draw conditions + draw offers | ⬜ Todo |
-| 7 | Live eval bar + post-match graph | ⬜ Todo |
-| 7B | Full game review (accuracy, blunders) | ⬜ Todo |
+| 5 | NNUE neural-network evaluation | ✅ Done |
+| 6 | Browser UI with timers | ✅ Done |
+| 6B | All draw conditions + draw offers | ✅ Done |
+| 7 | Live eval bar + post-match graph | ✅ Done |
+| 7B | Full game review (accuracy, classifications) | ✅ Done |
 | 8 | Online multiplayer via WebSockets | ⬜ Todo |
-| 9 | YourFish Lens (screen capture analysis) | ⬜ Todo |
+| 9 | YourFish Lens (screen-capture analysis) | ⬜ Todo |
 | 10 | CNN vision upgrade (any board style) | ⬜ Todo |
 | 11 | Lichess bot integration | ⬜ Todo |
 
----
-
-## 🧪 Running Tests
-
-```bash
-python test_yourfish.py
-```
+Beyond the original plan: **SEE**, a **chess.com-style review** with the full
+classification taxonomy + game/phase ratings, **live pre-computed analysis**, and an
+**A/B strength-testing harness**.
 
 ---
 
