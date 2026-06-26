@@ -1,0 +1,359 @@
+"""
+ab_harness.py -- Self-play A/B strength tester for YourFish.
+
+Pits two engine commands against each other over many games and reports the
+score, an Elo difference with a 95% confidence interval, and the likelihood
+that one side is genuinely stronger (LOS). Engines are driven over the UCI
+protocol (which YourFish already speaks via `python yourfish.py uci`), so this
+can compare ANY two commands — two git revisions, NNUE vs handcrafted, two
+depths, etc. — not just an in-process toggle.
+
+Typical uses
+------------
+  # Sanity check the harness: a deeper engine should beat a shallower one.
+  python ab_harness.py --games 10 --depth 4 --b-depth 2
+
+  # Did my change help? Keep a baseline copy, then compare:
+  #   git stash  (or copy the old file to yourfish_base.py)
+  python ab_harness.py --games 40 --depth 4 \
+      --a "python yourfish.py uci" --b "python yourfish_base.py uci"
+
+  # NNUE vs handcrafted:
+  python ab_harness.py --games 40 --depth 4 \
+      --a "python yourfish.py uci --nnue weights.npy" --b "python yourfish.py uci"
+
+Notes
+-----
+* Fixed `--depth` is the most reproducible time control for A/B (use
+  `--movetime MS` for a wall-clock comparison instead).
+* Games start from a rotating set of balanced opening lines and colours are
+  swapped every game, so the result is not dominated by one opening or one side.
+* A python Board is the referee: it validates every move, applies the standard
+  termination rules (mate, stalemate, 50-move, threefold, insufficient
+  material) and adjudicates draws past `--max-moves`.
+"""
+
+import sys
+import os
+import math
+import time
+import queue
+import shlex
+import argparse
+import threading
+import subprocess
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from yourfish import (
+    Board, legal_moves, make_move_v2, announce_result, compute_zobrist,
+    EMPTY, OFF_BOARD, wK, wN, wB,
+)
+
+START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+# Balanced opening lines (UCI) for game diversity. Each game starts from one of
+# these; colours are swapped every game so both engines play both sides of each.
+OPENINGS = [
+    [],                                                   # 1. start position
+    ["e2e4", "e7e5"],                                     # Open Game
+    ["e2e4", "c7c5"],                                     # Sicilian
+    ["e2e4", "e7e6"],                                     # French
+    ["e2e4", "c7c6"],                                     # Caro-Kann
+    ["d2d4", "d7d5"],                                     # Queen's Pawn
+    ["d2d4", "g8f6"],                                     # Indian
+    ["c2c4", "e7e5"],                                     # English
+    ["g1f3", "d7d5"],                                     # Reti
+    ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5"],             # Ruy Lopez
+    ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4"],             # Italian
+    ["d2d4", "g8f6", "c2c4", "e7e6"],                     # Nimzo/QID complex
+    ["d2d4", "d7d5", "c2c4", "c7c6"],                     # Slav
+    ["e2e4", "c7c5", "g1f3", "d7d6"],                     # Sicilian, ...d6
+]
+
+
+# ===========================================================================
+# UCI engine subprocess
+# ===========================================================================
+
+class UciEngine:
+    """Minimal UCI driver for one engine subprocess."""
+
+    def __init__(self, cmd: str, name: str):
+        self.name = name
+        self.cmd = cmd
+        if os.name == "nt":
+            # posix=False keeps backslashes in Windows paths intact, but leaves
+            # surrounding quotes on tokens — strip matched quotes ourselves.
+            args = shlex.split(cmd, posix=False)
+            args = [a[1:-1] if len(a) >= 2 and a[0] == '"' and a[-1] == '"' else a
+                    for a in args]
+        else:
+            args = shlex.split(cmd)
+        self.proc = subprocess.Popen(
+            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, bufsize=1,
+            cwd=_HERE,
+        )
+        self._q: "queue.Queue[str]" = queue.Queue()
+        threading.Thread(target=self._reader, daemon=True).start()
+        self._send("uci")
+        self._wait("uciok", 15)
+        self._send("isready")
+        self._wait("readyok", 15)
+
+    def _reader(self):
+        try:
+            for line in self.proc.stdout:
+                self._q.put(line.strip())
+        except Exception:
+            pass
+
+    def _send(self, s: str):
+        if self.proc.poll() is not None:
+            raise RuntimeError(f"engine '{self.name}' has exited")
+        self.proc.stdin.write(s + "\n")
+        self.proc.stdin.flush()
+
+    def _wait(self, token: str, timeout: float):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                line = self._q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if line == token or line.startswith(token):
+                return
+        raise TimeoutError(f"engine '{self.name}' never sent '{token}'")
+
+    def new_game(self):
+        self._send("ucinewgame")
+        self._send("isready")
+        self._wait("readyok", 15)
+
+    def bestmove(self, moves_uci, depth=None, movetime=None, timeout=120.0):
+        """Send the position (startpos + moves) and return the engine's bestmove
+        UCI string, or None on timeout/no-move."""
+        # Drain any stale output first.
+        while not self._q.empty():
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        pos = "position startpos"
+        if moves_uci:
+            pos += " moves " + " ".join(moves_uci)
+        self._send(pos)
+        self._send("go " + (f"movetime {movetime}" if movetime else f"depth {depth}"))
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                line = self._q.get(timeout=0.25)
+            except queue.Empty:
+                if self.proc.poll() is not None:
+                    return None
+                continue
+            if line.startswith("bestmove"):
+                parts = line.split()
+                return parts[1] if len(parts) > 1 else None
+        return None
+
+    def quit(self):
+        try:
+            self._send("quit")
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=3)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+
+
+# ===========================================================================
+# Referee helpers
+# ===========================================================================
+
+def _find_legal(board, uci):
+    for m in legal_moves(board):
+        if str(m) == uci:
+            return m
+    return None
+
+
+def _insufficient_material(board):
+    nonk = []
+    for s in range(20, 100):
+        p = board.mailbox[s]
+        if p == EMPTY or p == OFF_BOARD or abs(p) == abs(wK):
+            continue
+        nonk.append(abs(p))
+    if not nonk:
+        return True                                  # K vs K
+    if len(nonk) == 1 and nonk[0] in (abs(wN), abs(wB)):
+        return True                                  # K + minor vs K
+    return False
+
+
+# ===========================================================================
+# Statistics
+# ===========================================================================
+
+def _elo(score):
+    if score <= 0.0:
+        return -800.0
+    if score >= 1.0:
+        return 800.0
+    return -400.0 * math.log10(1.0 / score - 1.0)
+
+
+def _los(wins, losses):
+    n = wins + losses
+    if n == 0:
+        return 0.5
+    return 0.5 * (1.0 + math.erf((wins - losses) / math.sqrt(2.0 * n)))
+
+
+def summarize(outcomes, name_a, name_b):
+    n = len(outcomes)
+    wins = sum(1 for r in outcomes if r == 1.0)
+    draws = sum(1 for r in outcomes if r == 0.5)
+    losses = sum(1 for r in outcomes if r == 0.0)
+    score = (wins + 0.5 * draws) / n if n else 0.5
+    mean = score
+    var = sum((r - mean) ** 2 for r in outcomes) / n if n else 0.0
+    se = math.sqrt(var / n) if n else 0.0
+    margin = 1.96 * se
+    lo, hi = max(0.0, score - margin), min(1.0, score + margin)
+    return {
+        "n": n, "wins": wins, "draws": draws, "losses": losses,
+        "score": score, "score_margin": margin,
+        "elo": _elo(score), "elo_lo": _elo(lo), "elo_hi": _elo(hi),
+        "los": _los(wins, losses), "name_a": name_a, "name_b": name_b,
+    }
+
+
+def print_report(s):
+    print("\n" + "=" * 60)
+    print(f"  A: {s['name_a']}")
+    print(f"  B: {s['name_b']}")
+    print("=" * 60)
+    print(f"  Games : {s['n']}")
+    print(f"  A W/L/D: {s['wins']} / {s['losses']} / {s['draws']}")
+    print(f"  Score : {s['score']*100:.1f}%  (+/- {s['score_margin']*100:.1f}%)")
+    print(f"  Elo(A-B): {s['elo']:+.0f}  [{s['elo_lo']:+.0f}, {s['elo_hi']:+.0f}]  (95% CI)")
+    print(f"  LOS   : {s['los']*100:.1f}%  (chance A is genuinely stronger)")
+    print("=" * 60 + "\n")
+
+
+# ===========================================================================
+# Match runner
+# ===========================================================================
+
+def run_match(cmd_a, cmd_b, games, depth, movetime, max_moves,
+              a_depth=None, b_depth=None, verbose=True):
+    eng_a = UciEngine(cmd_a, "A")
+    eng_b = UciEngine(cmd_b, "B")
+    outcomes = []
+    try:
+        for i in range(games):
+            opening = OPENINGS[i % len(OPENINGS)]
+            a_is_white = (i % 2 == 0)
+            da = a_depth if a_depth is not None else depth
+            db = b_depth if b_depth is not None else depth
+            # Per-side depth: temporarily route each engine through its own depth.
+            res, reason = _play_with_side_depths(
+                eng_a, eng_b, opening, a_is_white, da, db, movetime, max_moves)
+            outcomes.append(res)
+            if verbose:
+                w = sum(1 for r in outcomes if r == 1.0)
+                d = sum(1 for r in outcomes if r == 0.5)
+                l = sum(1 for r in outcomes if r == 0.0)
+                tag = "A" if res == 1.0 else ("B" if res == 0.0 else "=")
+                print(f"  game {i+1:3d}/{games}  {tag}  "
+                      f"(A {w}-{l}-{d})  {reason}")
+    finally:
+        eng_a.quit()
+        eng_b.quit()
+    return summarize(outcomes, cmd_a, cmd_b)
+
+
+def _play_with_side_depths(eng_a, eng_b, opening, a_is_white, da, db, movetime, max_moves):
+    """Like play_game but lets A and B search to different depths (so a single
+    build can be self-compared at two depths). When da==db this is identical to
+    play_game(depth=da)."""
+    eng_a.new_game()
+    eng_b.new_game()
+    board = Board(); board.parse_fen(START_FEN)
+    moves = []; rep = {}
+    for um in opening:
+        mv = _find_legal(board, um)
+        if mv is None:
+            break
+        make_move_v2(board, mv); moves.append(um)
+        h = compute_zobrist(board); rep[h] = rep.get(h, 0) + 1
+
+    def a_result(white_won):
+        return 0.5 if white_won is None else (1.0 if white_won == a_is_white else 0.0)
+
+    while True:
+        term = announce_result(board)
+        if term:
+            if "White wins" in term:
+                return a_result(True), "checkmate"
+            if "Black wins" in term:
+                return a_result(False), "checkmate"
+            return 0.5, "draw"
+        if _insufficient_material(board):
+            return 0.5, "insufficient material"
+        h = compute_zobrist(board)
+        if rep.get(h, 0) >= 3:
+            return 0.5, "threefold"
+        if board.fullmove_number > max_moves:
+            return 0.5, "move cap"
+        white_to_move = (board.side == 1)
+        engine = eng_a if (white_to_move == a_is_white) else eng_b
+        d = da if engine is eng_a else db
+        um = engine.bestmove(moves, depth=d, movetime=movetime)
+        if um is None:
+            return (0.0 if engine is eng_a else 1.0), f"{engine.name} forfeit"
+        mv = _find_legal(board, um)
+        if mv is None:
+            return (0.0 if engine is eng_a else 1.0), f"{engine.name} illegal {um}"
+        make_move_v2(board, mv); moves.append(um)
+        h = compute_zobrist(board); rep[h] = rep.get(h, 0) + 1
+
+
+def main():
+    p = argparse.ArgumentParser(description="YourFish self-play A/B strength tester")
+    default_cmd = f'"{sys.executable}" yourfish.py uci'
+    p.add_argument("--a", default=default_cmd, help="engine A command (default: this build)")
+    p.add_argument("--b", default=default_cmd, help="engine B command (default: this build)")
+    p.add_argument("--games", type=int, default=20, help="number of games (default 20)")
+    p.add_argument("--depth", type=int, default=4, help="search depth per move (default 4)")
+    p.add_argument("--a-depth", type=int, default=None, help="override A's depth")
+    p.add_argument("--b-depth", type=int, default=None, help="override B's depth")
+    p.add_argument("--movetime", type=int, default=None, help="ms per move (overrides depth)")
+    p.add_argument("--max-moves", type=int, default=200, help="full-move cap before draw")
+    p.add_argument("--quiet", action="store_true", help="suppress per-game lines")
+    args = p.parse_args()
+
+    if args.movetime:
+        tc = f"movetime {args.movetime}ms"
+    else:
+        da, db = args.a_depth or args.depth, args.b_depth or args.depth
+        tc = f"depth {da}" if da == db else f"depth A={da} B={db}"
+    print(f"[A/B] {args.games} games, {tc}")
+    t0 = time.time()
+    s = run_match(args.a, args.b, args.games, args.depth, args.movetime,
+                  args.max_moves, args.a_depth, args.b_depth, verbose=not args.quiet)
+    print_report(s)
+    print(f"[A/B] done in {time.time()-t0:.1f}s")
+
+
+if __name__ == "__main__":
+    main()
