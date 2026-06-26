@@ -66,6 +66,16 @@ def _unbiased_evaluate(board, quiescence=False):
 _yf.evaluate = _unbiased_evaluate
 evaluate = _unbiased_evaluate
 
+
+def _display_eval(board) -> int:
+    """Contempt-neutral, White-POV eval used for the eval bar / graph history.
+    Strips the 50 cp side-to-move contempt so the curve doesn't zig-zag by 50 cp
+    every ply (which also produced spurious blunder markers on the graph)."""
+    score = _orig_evaluate(board)
+    if board.side == -1:
+        score += 50
+    return score
+
 # ---------------------------------------------------------------------------
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 CORS(app)
@@ -92,6 +102,18 @@ _engine_think_start: float = 0.0
 _engine_clock_at_start: float = 0.0
 
 # ---------------------------------------------------------------------------
+# Move-classification taxonomy (chess.com-style), best -> worst.
+# ---------------------------------------------------------------------------
+_CLASS_KEYS = ["brilliant", "great", "best", "excellent", "good", "book",
+               "inaccuracy", "mistake", "miss", "blunder"]
+
+def _empty_stats() -> dict:
+    return {k: 0 for k in _CLASS_KEYS}
+
+def _empty_phases() -> dict:
+    return {"opening": None, "middlegame": None, "endgame": None}
+
+# ---------------------------------------------------------------------------
 # Analysis state (survives new_game so the Review tab keeps showing results)
 # ---------------------------------------------------------------------------
 _analysis: dict = {
@@ -101,8 +123,12 @@ _analysis: dict = {
     "current_move": "",
     "white_accuracy": None,
     "black_accuracy": None,
-    "white_stats": {k: 0 for k in ["brilliant","best","excellent","good","inaccuracy","mistake","blunder"]},
-    "black_stats": {k: 0 for k in ["brilliant","best","excellent","good","inaccuracy","mistake","blunder"]},
+    "white_rating": None,
+    "black_rating": None,
+    "white_phases": _empty_phases(),
+    "black_phases": _empty_phases(),
+    "white_stats": _empty_stats(),
+    "black_stats": _empty_stats(),
     "opening_name": None,
     "critical_moment": None,
     "moves": [],
@@ -110,6 +136,33 @@ _analysis: dict = {
 _analysis_lock = threading.Lock()
 _analysis_executor = ThreadPoolExecutor(max_workers=1)
 _sse_queue: queue.Queue = queue.Queue(maxsize=200)
+
+# ---------------------------------------------------------------------------
+# Analysis search depth/time — shared by the post-game worker AND the live
+# incremental pre-compute, so cached scores are directly comparable.
+# ---------------------------------------------------------------------------
+ANALYSIS_MAX_DEPTH = 14
+ANALYSIS_TIME_LIMIT = 4.0
+
+# ---------------------------------------------------------------------------
+# Live incremental analysis pre-compute.
+#   While it is the human's turn the engine sits idle, so we use that time to
+#   deep-search the positions reached so far and cache the result keyed by FEN.
+#   When the game ends the post-game report reuses the cache instead of
+#   re-searching every position, so it appears almost instantly.
+#
+#   Gameplay never lags, by design:
+#     * the worker only searches while the engine is NOT searching (_engine_busy),
+#     * the engine's own search is bounded by wall-clock time, so even a brief
+#       CPU overlap makes it search shallower for that move — never slower.
+#     * results from a previous game are discarded via the generation id.
+# ---------------------------------------------------------------------------
+_engine_busy = threading.Event()
+_postgame_busy = threading.Event()   # set while the post-game report is generating
+_precomp_lock = threading.Lock()
+_precomp: dict = {}            # fen -> {"score","best_uci","best_san","pv_line"}
+_precomp_gen: str = ""         # current game id; stale-game results are dropped
+_precomp_queue: "queue.Queue" = queue.Queue()
 
 # ---------------------------------------------------------------------------
 # Opening book (server-side, for analysis opening detection)
@@ -431,7 +484,12 @@ def run_engine_search():
 
     stop_event = threading.Event()
     tm = TimeManager(allocated_time, stop_event)
-    eng_move = search(board_copy, depth, tm, state=search_state)
+    # Tell the incremental analyzer to back off the CPU while we search.
+    _engine_busy.set()
+    try:
+        eng_move = search(board_copy, depth, tm, state=search_state)
+    finally:
+        _engine_busy.clear()
 
     with _lock:
         # FIX-2: bail if game was replaced while we were searching
@@ -505,7 +563,7 @@ def run_engine_search():
         game["history_log"].append({"move": eng_move, "san": san, "captured": captured_char})
         game["turn"] = "w" if board.side == 1 else "b"
 
-        eval_cp = evaluate(board)
+        eval_cp = _display_eval(board)
         game["eval_history"].append({"move_number": len(game["move_history"]),
                                       "side": engine_side_label, "cp": eval_cp, "move": str(eng_move)})
         game["position_history"].append({
@@ -522,6 +580,11 @@ def run_engine_search():
             "best_move_eval": None, "engine_line": None, "cp_loss": None,
         })
         game["_last_eval"] = eval_cp
+
+        # Pre-compute analysis for the position the human now faces (the engine
+        # is idle during the human's turn) and for the engine's own move.
+        _enqueue_precomp(fen_before_eng)
+        _enqueue_precomp(board.to_fen())
 
         terminal = announce_result(board)
         if terminal:
@@ -554,11 +617,15 @@ def init_game(color="white", time_limit_ms=300000, increment_ms=3000, engine_dep
     b = Board()
     b.parse_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
     human_side = 1 if color == "white" else -1
-    initial_eval = evaluate(b)
+    initial_eval = _display_eval(b)
 
     # FIX-2: generate a fresh epoch id for this game
     new_game_id = uuid.uuid4().hex
     _current_game_id = new_game_id
+
+    # Start a fresh pre-compute generation so cached results from the previous
+    # game are discarded and never leak into this one's analysis.
+    _reset_precomp(new_game_id)
 
     game = {
         "game_id": new_game_id,                    # FIX-2
@@ -699,7 +766,7 @@ def make_move_route():
         game["history_log"].append({"move": move, "san": san, "captured": captured_char})
         game["turn"] = "w" if board.side == 1 else "b"
 
-        eval_cp = evaluate(board)
+        eval_cp = _display_eval(board)
         game["eval_history"].append({"move_number": len(game["move_history"]),
                                       "side": human_side_label, "cp": eval_cp, "move": str(move)})
         game["position_history"].append({
@@ -716,6 +783,9 @@ def make_move_route():
             "best_move_eval": None, "engine_line": None, "cp_loss": None,
         })
         game["_last_eval"] = eval_cp
+
+        # Queue the human's just-played position for background pre-analysis.
+        _enqueue_precomp(fen_before_human)
 
         terminal = announce_result(board)
         if terminal:
@@ -800,6 +870,9 @@ def undo_route():
         game["game_over"] = False
         game["result"] = None
         game["reason"] = None
+        # Clear any pending/declined draw offer so it can't survive the takeback.
+        game["draw_offer"] = {"pending": False, "offered_by": None}
+        game["ai_declined_draw"] = False
         game["state_version"] = game.get("state_version", 0) + 1  # FIX-3
 
         with _analysis_lock:
@@ -809,8 +882,12 @@ def undo_route():
             _analysis["moves"] = []
             _analysis["white_accuracy"] = None
             _analysis["black_accuracy"] = None
-            _analysis["white_stats"] = {k: 0 for k in ["brilliant","best","excellent","good","inaccuracy","mistake","blunder"]}
-            _analysis["black_stats"] = {k: 0 for k in ["brilliant","best","excellent","good","inaccuracy","mistake","blunder"]}
+            _analysis["white_rating"] = None
+            _analysis["black_rating"] = None
+            _analysis["white_phases"] = _empty_phases()
+            _analysis["black_phases"] = _empty_phases()
+            _analysis["white_stats"] = _empty_stats()
+            _analysis["black_stats"] = _empty_stats()
             _analysis["critical_moment"] = None
             _analysis["opening_name"] = None
 
@@ -825,6 +902,10 @@ def resign_route():
         if game["game_over"]:
             return jsonify({"error": "Game is already over."}), 400
         game["game_over"] = True
+        # A search thread may be mid-move; it bails on game_over, but clear the
+        # flag here so the UI never gets stuck showing "engine thinking".
+        game["engine_thinking"] = False
+        game["draw_offer"] = {"pending": False, "offered_by": None}
         if game["human_side"] == 1:
             game["result"] = "Black wins"; game["reason"] = "by resignation"
         else:
@@ -851,7 +932,7 @@ def run_ai_draw_response():
         if not game["draw_offer"]["pending"] or game["game_over"]:
             return
         mn = len(game["move_history"])
-        cp = evaluate(game["board"])
+        cp = _display_eval(game["board"])
         ai_side = -game["human_side"]
         if ai_should_accept_draw(cp, mn, ai_side):
             game["game_over"] = True
@@ -1032,43 +1113,181 @@ def exit_explore_route():
 # Analysis
 # ===========================================================================
 
-def _calc_accuracy(cp_losses: list) -> float:
-    """
-    FIX-7: Real Lichess accuracy formula with NO fudge factor.
-    The original code multiplied avg by 0.16 to inflate scores;
-    that is removed here so accuracy reflects genuine play quality.
-    """
-    if not cp_losses:
+def _win_pct(cp_white: float) -> float:
+    """Convert a centipawn eval (White's POV) to a 0..100 win-percentage,
+    using Lichess' winning-chances curve. Evals are capped at +-1000cp."""
+    cp = max(-1000.0, min(1000.0, float(cp_white)))
+    return 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * cp)) - 1.0)
+
+
+def _move_accuracy(win_pct_drop: float) -> float:
+    """Per-move accuracy from the drop in win-% caused by the move.
+    This is the real Lichess formula — its input is a win-% delta (0..100),
+    NOT a raw centipawn loss (the previous bug, which collapsed accuracy)."""
+    acc = 103.1668 * math.exp(-0.04354 * win_pct_drop) - 3.1669
+    return max(0.0, min(100.0, acc))
+
+
+def _calc_accuracy(win_pct_drops: list) -> float:
+    """Game accuracy = mean of the per-move accuracies (each derived from that
+    move's win-% drop). Empty -> 100.0 (no moves to penalise)."""
+    if not win_pct_drops:
         return 100.0
-    avg = sum(cp_losses) / len(cp_losses)
-    acc = 103.1668 * math.exp(-0.04354 * avg) - 3.1669
-    return round(max(0.0, min(100.0, acc)), 1)
+    accs = [_move_accuracy(d) for d in win_pct_drops]
+    return round(sum(accs) / len(accs), 1)
 
 
-def _classify_move(cp_loss: int, played_is_best: bool, is_sacrifice: bool) -> str:
-    if played_is_best and cp_loss == 0 and is_sacrifice:
-        return "Brilliant"
+def _est_rating(acc):
+    """Rough performance-rating estimate from a player's game accuracy.
+    Tuned so ~68% -> ~1050 and ~38% -> ~100, matching chess.com's ballpark."""
+    if acc is None:
+        return None
+    return int(max(100, min(3000, round((acc - 40.0) * 38.0))))
+
+
+def _phase_of(fen: str, move_number: int) -> str:
+    """Bucket a position into opening / middlegame / endgame for phase ratings."""
+    placement = fen.split(" ")[0]
+    heavy = sum(1 for ch in placement if ch in "nbrqNBRQ")   # non-king, non-pawn
+    if heavy <= 6:
+        return "endgame"
+    if move_number <= 16:        # first 8 full moves
+        return "opening"
+    return "middlegame"
+
+
+def _classify(played_is_best: bool, drop: float, before_wp: float, after_wp: float,
+              second_gap: float, is_sacrifice: bool, is_book: bool) -> str:
+    """chess.com-style classification driven by win-% drop (0..100).
+
+    drop        - win% lost by the move (for the side that moved)
+    before_wp   - win% of the best line (mover's POV) before the move
+    after_wp    - win% actually reached (mover's POV) after the move
+    second_gap  - how much better the best move is than the 2nd-best (mover POV)
+    is_sacrifice/is_book - special-case flags
+    """
+    if is_book:
+        return "Book"
     if played_is_best:
+        if is_sacrifice and after_wp >= 50.0:
+            return "Brilliant"
         return "Best"
-    if cp_loss <= 10:  return "Excellent"
-    if cp_loss <= 25:  return "Good"
-    if cp_loss <= 100: return "Inaccuracy"
-    if cp_loss <= 200: return "Mistake"
+    if drop <= 2.0:
+        # Nearly as good as the top move. If it was the only strong option
+        # (everything else much worse), that's a "Great" find.
+        return "Great" if second_gap >= 10.0 else "Excellent"
+    if drop <= 5.0:
+        return "Good"
+    if drop <= 10.0:
+        return "Inaccuracy"
+    # A sizable error. If the player was clearly winning and merely let some of
+    # the advantage slip (without collapsing into a lost position) it's a "Miss"
+    # (a missed conversion), otherwise a Mistake/Blunder by magnitude.
+    if before_wp >= 65.0 and after_wp >= 35.0:
+        return "Miss"
+    if drop <= 20.0:
+        return "Mistake"
     return "Blunder"
 
 
+def _analyze_one(fen: str, state) -> dict:
+    """Deep-search a single position and return its score (White POV), best
+    move (uci + san) and principal variation. Shared by the live pre-compute
+    and the post-game worker so both produce identical, comparable results."""
+    b = Board(); b.parse_fen(fen)
+    results = analyse_position(b, max_depth=ANALYSIS_MAX_DEPTH,
+                               time_limit=ANALYSIS_TIME_LIMIT, state=state)
+    if results:
+        best = results[0]
+        best_uci = str(best["move"])
+        b2 = Board(); b2.parse_fen(fen)
+        try:
+            best_san = to_san(b2, best["move"])
+        except Exception:
+            best_san = best_uci
+        try:
+            pv_board = Board(); pv_board.parse_fen(fen)
+            pv_parts = []
+            for pv_move in best["pv"][:5]:
+                pv_parts.append(to_san(pv_board, pv_move))
+                make_move_v2(pv_board, pv_move)
+            pv_line = " ".join(pv_parts)
+        except Exception:
+            pv_line = best_uci
+        second_score = results[1]["score"] if len(results) > 1 else None
+        return {"score": best["score"], "best_uci": best_uci,
+                "best_san": best_san, "pv_line": pv_line, "second_score": second_score}
+    # No legal move: checkmate (huge loss for side to move) or stalemate (0).
+    score = (-1000000 if is_in_check(b, b.side) else 0) * (1 if b.side == 1 else -1)
+    return {"score": score, "best_uci": None, "best_san": None,
+            "pv_line": None, "second_score": None}
+
+
+def _reset_precomp(gen: str) -> None:
+    """Start a fresh pre-compute generation (called on new game)."""
+    global _precomp_gen
+    with _precomp_lock:
+        _precomp_gen = gen
+        _precomp.clear()
+
+
+def _enqueue_precomp(fen: str) -> None:
+    """Queue a position for background deep-search during the human's turn."""
+    if fen:
+        _precomp_queue.put((_precomp_gen, fen))
+
+
+def _incremental_worker() -> None:
+    """Background thread: deep-search queued positions while the engine is idle,
+    caching results by FEN for an instant post-game report."""
+    incr_state = SearchState()
+    # Strip the contempt bias exactly like the post-game analysis (thread-local).
+    _analysis_thread_active.active = True
+    while True:
+        try:
+            gen, fen = _precomp_queue.get()
+        except Exception:
+            continue
+        if gen != _precomp_gen:
+            continue                      # stale game — drop it
+        with _precomp_lock:
+            if fen in _precomp:
+                continue                  # already cached
+        # Yield the CPU while the engine is searching OR the post-game report is
+        # generating, so neither gameplay nor the report is slowed by precompute.
+        while (_engine_busy.is_set() or _postgame_busy.is_set()) and gen == _precomp_gen:
+            time.sleep(0.05)
+        if gen != _precomp_gen:
+            continue
+        try:
+            res = _analyze_one(fen, incr_state)
+        except Exception as e:
+            print(f"  [Precompute] error: {e}")
+            continue
+        with _precomp_lock:
+            if gen == _precomp_gen:
+                _precomp[fen] = res
+
+
+threading.Thread(target=_incremental_worker, daemon=True).start()
+
+
 def _run_analysis_worker(positions: list) -> None:
-    """FIX-6 + FIX-7 + FIX-8: isolated SearchState, real accuracy, warm TT."""
-    _ANALYSIS_MAX_DEPTH = 14
-    _ANALYSIS_TIME_LIMIT = 4.0
+    """Isolated SearchState, real (win%-based) accuracy, warm TT, and reuse of
+    the live incremental pre-compute cache so the report is near-instant."""
+    _ANALYSIS_MAX_DEPTH = ANALYSIS_MAX_DEPTH
+    _ANALYSIS_TIME_LIMIT = ANALYSIS_TIME_LIMIT
 
     global _analysis
     total = len(positions)
-    estimated_secs = total * _ANALYSIS_TIME_LIMIT
-    print(f"  [Analysis] {total} positions, ~{estimated_secs:.0f}s "
+    with _precomp_lock:
+        uncached = sum(1 for p in positions if p.get("fen_before") not in _precomp)
+    estimated_secs = max(1, uncached) * _ANALYSIS_TIME_LIMIT
+    print(f"  [Analysis] {total} positions ({uncached} to search), ~{estimated_secs:.0f}s "
           f"(depth={_ANALYSIS_MAX_DEPTH}, {_ANALYSIS_TIME_LIMIT}s each)")
 
     _analysis_thread_active.active = True
+    _postgame_busy.set()   # pause the incremental precompute while we run
 
     # FIX-6: one SearchState for the ENTIRE analysis run; never shared with
     # the live game thread. The TT stays warm across all positions and all
@@ -1081,21 +1300,27 @@ def _run_analysis_worker(positions: list) -> None:
             _analysis["progress"] = 0
             _analysis["total"] = total
             _analysis["moves"] = [dict(p) for p in positions]
-            _analysis["white_stats"] = {k: 0 for k in ["brilliant","best","excellent","good","inaccuracy","mistake","blunder"]}
-            _analysis["black_stats"] = {k: 0 for k in ["brilliant","best","excellent","good","inaccuracy","mistake","blunder"]}
+            _analysis["white_stats"] = _empty_stats()
+            _analysis["black_stats"] = _empty_stats()
+            _analysis["white_phases"] = _empty_phases()
+            _analysis["black_phases"] = _empty_phases()
+            _analysis["white_rating"] = None
+            _analysis["black_rating"] = None
             _analysis["critical_moment"] = None
             _analysis["opening_name"] = None
             _analysis["white_accuracy"] = None
             _analysis["black_accuracy"] = None
 
-        white_losses, black_losses = [], []
+        white_drops, black_drops = [], []   # per-move win-% drops (for accuracy)
+        white_phase_drops = {"opening": [], "middlegame": [], "endgame": []}
+        black_phase_drops = {"opening": [], "middlegame": [], "endgame": []}
         max_swing, critical_idx = 0, None
         brilliant_count = 0
         _BRILLIANT_CAP = 2
 
-        search_scores, best_ucis, best_sans, pv_lines = [], [], [], []
+        search_scores, second_scores, best_ucis, best_sans, pv_lines = [], [], [], [], []
 
-        # ---- PASS 1: search every position ----
+        # ---- PASS 1: search every position (reuse the live pre-compute cache) ----
         for idx, pos in enumerate(_analysis["moves"]):
             try:
                 if pos.get("move_number", 99) <= 15:
@@ -1104,39 +1329,17 @@ def _run_analysis_worker(positions: list) -> None:
                         with _analysis_lock:
                             _analysis["opening_name"] = OPENING_BOOK[fp]
 
-                b = Board(); b.parse_fen(pos["fen_before"])
-                # FIX-8: pass analysis_state so TT stays warm across positions
-                results = analyse_position(b, max_depth=_ANALYSIS_MAX_DEPTH,
-                                            time_limit=_ANALYSIS_TIME_LIMIT,
-                                            state=analysis_state)
-                if results:
-                    best = results[0]
-                    search_scores.append(best["score"])
-                    best_uci = str(best["move"])
-                    best_ucis.append(best_uci)
-                    b2 = Board(); b2.parse_fen(pos["fen_before"])
-                    try:
-                        best_san = to_san(b2, best["move"])
-                    except Exception:
-                        best_san = best_uci
-                    best_sans.append(best_san)
-                    try:
-                        pv_board = Board(); pv_board.parse_fen(pos["fen_before"])
-                        pv_parts = []
-                        for pv_move in best["pv"][:5]:
-                            pv_parts.append(to_san(pv_board, pv_move))
-                            make_move_v2(pv_board, pv_move)
-                        pv_lines.append(" ".join(pv_parts))
-                    except Exception:
-                        pv_lines.append(best_uci)
-                else:
-                    score = (-1000000 if is_in_check(b, b.side) else 0) * (1 if b.side == 1 else -1)
-                    search_scores.append(score)
-                    best_ucis.append(None); best_sans.append(None); pv_lines.append(None)
+                fen_b = pos["fen_before"]
+                with _precomp_lock:
+                    cached = _precomp.get(fen_b)
+                r = cached if cached is not None else _analyze_one(fen_b, analysis_state)
+                search_scores.append(r["score"]); best_ucis.append(r["best_uci"])
+                best_sans.append(r["best_san"]); pv_lines.append(r["pv_line"])
+                second_scores.append(r.get("second_score"))
             except Exception as e:
                 print(f"  [Analysis] Error pos {idx}: {e}")
                 search_scores.append(None); best_ucis.append(None)
-                best_sans.append(None); pv_lines.append(None)
+                best_sans.append(None); pv_lines.append(None); second_scores.append(None)
 
             try:
                 _sse_queue.put_nowait(json.dumps({
@@ -1147,7 +1350,7 @@ def _run_analysis_worker(positions: list) -> None:
             except queue.Full:
                 pass
 
-        # Search final position
+        # Search final position (cache-aware)
         try:
             final_fen = _analysis["moves"][-1]["fen_after"]
             b_final = Board(); b_final.parse_fen(final_fen)
@@ -1155,9 +1358,10 @@ def _run_analysis_worker(positions: list) -> None:
             if not mvs:
                 fs = (-1000000 if is_in_check(b_final, b_final.side) else 0)
             else:
-                fr = analyse_position(b_final, max_depth=_ANALYSIS_MAX_DEPTH,
-                                       time_limit=_ANALYSIS_TIME_LIMIT, state=analysis_state)
-                fs = fr[0]["score"] if fr else evaluate(b_final)
+                with _precomp_lock:
+                    cached = _precomp.get(final_fen)
+                fs = (cached if cached is not None
+                      else _analyze_one(final_fen, analysis_state))["score"]
             search_scores.append(fs)
         except Exception as e:
             print(f"  [Analysis] Error final pos: {e}")
@@ -1185,8 +1389,25 @@ def _run_analysis_worker(positions: list) -> None:
                 cp_loss = max(0, (best_score - next_score) if side == "w" else (next_score - best_score))
                 cp_loss = min(cp_loss, 1000)
 
+            # Win% from the moving side's POV (scores are White POV; flip for Black).
+            second_score = second_scores[idx]
+            if side == "w":
+                wp_before = _win_pct(best_score); wp_after = _win_pct(next_score)
+                wp_second = _win_pct(second_score) if second_score is not None else wp_before
+            else:
+                wp_before = _win_pct(-best_score); wp_after = _win_pct(-next_score)
+                wp_second = _win_pct(-second_score) if second_score is not None else wp_before
+            drop = 0.0 if played_is_best else max(0.0, wp_before - wp_after)
+            second_gap = max(0.0, wp_before - wp_second)
+
+            # Opening-book move? (free — excluded from accuracy)
+            is_book = (pos.get("move_number", 99) <= 12
+                       and pos["fen_before"].split(" ")[0] in OPENING_BOOK)
+
+            # Sacrifice detection for Brilliant: a >=minor piece offered to a
+            # square defended by an enemy pawn, position still good afterwards.
             is_sacrifice = False
-            if played_is_best and cp_loss == 0 and brilliant_count < _BRILLIANT_CAP:
+            if played_is_best and drop <= 2.0 and not is_book and brilliant_count < _BRILLIANT_CAP:
                 try:
                     b = Board(); b.parse_fen(pos["fen_before"])
                     mo = parse_human_move(played_uci, b)
@@ -1197,12 +1418,12 @@ def _run_analysis_worker(positions: list) -> None:
                             ep_p = bP if b.side == 1 else wP
                             pdirs = (-9, -11) if b.side == 1 else (9, 11)
                             if any(b.mailbox[mo.to_sq + d] == ep_p for d in pdirs):
-                                post_ok = (next_score >= -50) if b.side == 1 else (next_score <= 50)
-                                is_sacrifice = post_ok
+                                is_sacrifice = (wp_after >= 50.0)
                 except Exception:
                     pass
 
-            clf = _classify_move(cp_loss, played_is_best, is_sacrifice)
+            clf = _classify(played_is_best, drop, wp_before, wp_after,
+                            second_gap, is_sacrifice, is_book)
             if clf == "Brilliant":
                 brilliant_count += 1
                 if brilliant_count > _BRILLIANT_CAP:
@@ -1212,8 +1433,13 @@ def _run_analysis_worker(positions: list) -> None:
             if swing > max_swing:
                 max_swing = swing; critical_idx = idx
 
-            if side == "w": white_losses.append(cp_loss)
-            else: black_losses.append(cp_loss)
+            # Accuracy & phase ratings (book moves excluded — they're "free").
+            phase = _phase_of(pos["fen_before"], pos.get("move_number", 1))
+            if not is_book:
+                if side == "w":
+                    white_drops.append(drop); white_phase_drops[phase].append(drop)
+                else:
+                    black_drops.append(drop); black_phase_drops[phase].append(drop)
 
             raw_cp_losses.append((idx, cp_loss, side))
 
@@ -1224,6 +1450,7 @@ def _run_analysis_worker(positions: list) -> None:
                 _analysis["moves"][idx]["best_move_eval"] = best_score
                 _analysis["moves"][idx]["engine_line"]    = pv_line
                 _analysis["moves"][idx]["cp_loss"]        = cp_loss
+                _analysis["moves"][idx]["phase"]          = phase
                 key = clf.lower()
                 if side == "w":
                     if key in _analysis["white_stats"]: _analysis["white_stats"][key] += 1
@@ -1231,10 +1458,18 @@ def _run_analysis_worker(positions: list) -> None:
                     if key in _analysis["black_stats"]: _analysis["black_stats"][key] += 1
                 _analysis["progress"] = idx + 1
                 _analysis["current_move"] = pos.get("move_san","")
-                # FIX-7: real accuracy
-                _analysis["white_accuracy"] = _calc_accuracy(white_losses)
-                _analysis["black_accuracy"] = _calc_accuracy(black_losses)
+                _analysis["white_accuracy"] = _calc_accuracy(white_drops)
+                _analysis["black_accuracy"] = _calc_accuracy(black_drops)
                 _analysis["critical_moment"] = critical_idx
+
+        # ---- Per-phase accuracy + estimated game rating per side ----
+        with _analysis_lock:
+            _analysis["white_phases"] = {
+                ph: (_calc_accuracy(d) if d else None) for ph, d in white_phase_drops.items()}
+            _analysis["black_phases"] = {
+                ph: (_calc_accuracy(d) if d else None) for ph, d in black_phase_drops.items()}
+            _analysis["white_rating"] = _est_rating(_analysis["white_accuracy"])
+            _analysis["black_rating"] = _est_rating(_analysis["black_accuracy"])
 
         # ---- PASS 3: quality_score percentile ----
         valid_flat = [e[1] for e in raw_cp_losses if e is not None]
@@ -1263,6 +1498,7 @@ def _run_analysis_worker(positions: list) -> None:
         except queue.Full: pass
     finally:
         _analysis_thread_active.active = False
+        _postgame_busy.clear()
 
 
 def _trigger_analysis(positions: list) -> None:
@@ -1311,6 +1547,10 @@ def analysis_report_route():
             "total":           _analysis["total"],
             "white_accuracy":  _analysis["white_accuracy"],
             "black_accuracy":  _analysis["black_accuracy"],
+            "white_rating":    _analysis.get("white_rating"),
+            "black_rating":    _analysis.get("black_rating"),
+            "white_phases":    _analysis.get("white_phases", _empty_phases()),
+            "black_phases":    _analysis.get("black_phases", _empty_phases()),
             "white_stats":     _analysis["white_stats"],
             "black_stats":     _analysis["black_stats"],
             "opening_name":    _analysis["opening_name"],

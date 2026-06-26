@@ -106,31 +106,51 @@ select{font-family:inherit}
 #btn-cpfen:hover{color:var(--text-primary)}
 #fen-text{font-family:'Courier New',monospace;font-size:10px;color:var(--text-secondary);background:var(--bg-elevated);padding:8px;border-radius:4px;word-break:break-all;line-height:1.6;user-select:all}
 
-/* ===== REVIEW TAB ===== */
+/* ===== REVIEW TAB (chess.com-style Game Review) ===== */
+#rev-head{display:flex;align-items:center;gap:8px;font-size:16px;font-weight:700;letter-spacing:-.2px;padding-bottom:12px;margin-bottom:12px;border-bottom:1px solid var(--border)}
+#rev-head .rev-star{color:var(--accent-green);font-size:18px}
 #anal-loading{margin-bottom:14px}
 #anal-plbl{font-size:12px;color:var(--text-secondary);margin-bottom:6px}
 #prog-track{background:var(--bg-elevated);border-radius:4px;height:6px;overflow:hidden}
 #prog-bar{background:var(--accent-green);height:100%;width:0;border-radius:4px;transition:width .3s}
-#acc-cards{display:none;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}
-#acc-cards.show{display:grid}
-.acc-card{background:var(--bg-base);border:1px solid var(--border);border-radius:12px;padding:16px;text-align:center}
-.acc-who{font-size:11px;color:var(--text-secondary);margin-bottom:8px}
-.acc-ring{position:relative;width:80px;height:80px;margin:0 auto 6px}
-.acc-ring svg{transform:rotate(-90deg);display:block}
-.acc-num{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:17px;font-weight:600}
-.acc-lbl{font-size:11px;color:var(--text-secondary)}
-#opening-lbl{font-style:italic;color:var(--text-secondary);text-align:center;font-size:13px;margin-bottom:12px;min-height:16px}
-.badge-grp{margin-bottom:10px;display:none}
-.badge-grp.show{display:block}
-.bgt{font-size:11px;color:var(--text-muted);margin-bottom:5px}
-.bgr{display:flex;flex-wrap:wrap;gap:5px}
-.clf-pill{padding:3px 8px;border-radius:20px;font-size:11px;font-weight:600;border:none;transition:opacity .15s;white-space:nowrap;cursor:pointer}
-.clf-pill.dim{background:var(--bg-elevated)!important;color:var(--text-muted)!important}
+
+#rev-report{display:none}
+#rev-report.show{display:block}
+
+.rev-players{display:flex;gap:10px;margin-bottom:14px}
+.rev-player{flex:1;background:var(--bg-base);border:1px solid var(--border);border-radius:14px;padding:14px 8px 12px;display:flex;flex-direction:column;align-items:center;gap:7px}
+.rev-av{width:46px;height:46px;border-radius:10px;background:var(--bg-elevated);display:flex;align-items:center;justify-content:center;font-size:21px;font-weight:800;color:#fff}
+.rev-player.you .rev-av{background:var(--accent-green)}
+.rev-pname{font-size:12px;color:var(--text-secondary);font-weight:600;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rev-accbox{font-size:23px;font-weight:800;color:#fff;background:var(--bg-elevated);border-radius:9px;padding:5px 14px;min-width:72px;text-align:center;font-variant-numeric:tabular-nums}
+.rev-acc-lbl{font-size:10px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.6px;font-weight:600}
+
+#opening-lbl{font-style:italic;color:var(--text-secondary);text-align:center;font-size:13px;margin-bottom:10px;min-height:16px}
+
+.rev-ctable{margin:6px 0 4px}
+.ctrow{display:grid;grid-template-columns:1fr 30px 26px 30px;align-items:center;gap:8px;padding:6px 6px;border-radius:7px;cursor:pointer;transition:background .12s}
+.ctrow:hover{background:rgba(255,255,255,.045)}
+.ctrow.zero{opacity:.4}
+.ctrow.sel{background:rgba(129,182,76,.14);box-shadow:inset 0 0 0 1px rgba(129,182,76,.4)}
+.ct-label{font-size:13px;font-weight:600}
+.ct-ic{width:22px;height:22px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:800;justify-self:center;line-height:1}
+.ct-w,.ct-b{font-size:13px;font-weight:800;text-align:center;font-variant-numeric:tabular-nums}
+
+.rev-meta{margin:12px 0;border-top:1px solid var(--border);padding-top:8px}
+.metarow{display:grid;grid-template-columns:1fr 56px 56px;align-items:center;padding:7px 6px}
+.metarow .ml{font-size:13px;font-weight:600;color:var(--text-secondary)}
+.meta-val{justify-self:center;font-size:14px;font-weight:800;min-width:50px;text-align:center;border-radius:7px;padding:3px 0;background:var(--bg-elevated);font-variant-numeric:tabular-nums}
+.meta-dot{justify-self:center;width:24px;height:24px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:800;line-height:1}
+
+.rev-start-btn{width:100%;padding:14px;border-radius:11px;border:none;background:var(--accent-green);color:#fff;font-size:15px;font-weight:800;letter-spacing:.2px;box-shadow:0 3px 0 #5e8a37;transition:transform .07s,box-shadow .07s,filter .15s;margin-bottom:12px}
+.rev-start-btn:hover{filter:brightness(1.06)}
+.rev-start-btn:active{transform:translateY(2px);box-shadow:0 1px 0 #5e8a37}
+
 #export-row{display:none;gap:8px;margin-bottom:14px}
 #export-row.show{display:flex}
-.exp-btn{flex:1;padding:8px;border-radius:6px;border:1px solid var(--border-light);background:transparent;color:var(--text-secondary);font-size:12px;transition:all .15s}
-.exp-btn:hover{color:var(--text-primary);border-color:#444}
-#graph-wrap{display:none;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--bg-base);margin-top:4px}
+.exp-btn{flex:1;padding:9px;border-radius:8px;border:1px solid var(--border-light);background:transparent;color:var(--text-secondary);font-size:12px;font-weight:600;transition:all .15s}
+.exp-btn:hover{color:var(--text-primary);border-color:#444;background:rgba(255,255,255,.03)}
+#graph-wrap{display:none;border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--bg-base);margin-bottom:12px}
 #graph-wrap.show{display:block}
 #eval-svg{display:block;width:100%;cursor:crosshair}
 
@@ -304,42 +324,45 @@ select{font-family:inherit}
 
       <!-- REVIEW TAB -->
       <div class="tab-pane" id="pane-review">
+        <div id="rev-head"><span class="rev-star">&#9733;</span> Game Review</div>
         <div id="anal-loading">
           <div id="anal-plbl">Waiting for game to end...</div>
           <div id="prog-track"><div id="prog-bar"></div></div>
         </div>
-        <div id="acc-cards">
-          <div class="acc-card">
-            <div class="acc-who" id="acc-who-w">You (White)</div>
-            <div class="acc-ring">
-              <svg width="80" height="80" viewBox="0 0 80 80">
-                <circle cx="40" cy="40" r="30" fill="none" stroke="#1e1e1e" stroke-width="8"/>
-                <circle cx="40" cy="40" r="30" fill="none" stroke="#2ecc71" stroke-width="8" stroke-dasharray="0 188.5" stroke-linecap="round" id="arc-w"/>
-              </svg>
-              <div class="acc-num" id="num-w">&#8212;</div>
+
+        <div id="rev-report">
+          <!-- Players + accuracy -->
+          <div class="rev-players">
+            <div class="rev-player" id="revp-w">
+              <div class="rev-av" id="rev-av-w">Y</div>
+              <div class="rev-pname" id="rev-name-w">You</div>
+              <div class="rev-accbox" id="rev-acc-w">&#8212;</div>
+              <div class="rev-acc-lbl">Accuracy</div>
             </div>
-            <div class="acc-lbl">Accuracy</div>
+            <div class="rev-player" id="revp-b">
+              <div class="rev-av" id="rev-av-b">E</div>
+              <div class="rev-pname" id="rev-name-b">Engine</div>
+              <div class="rev-accbox" id="rev-acc-b">&#8212;</div>
+              <div class="rev-acc-lbl">Accuracy</div>
+            </div>
           </div>
-          <div class="acc-card">
-            <div class="acc-who" id="acc-who-b">Engine (Black)</div>
-            <div class="acc-ring">
-              <svg width="80" height="80" viewBox="0 0 80 80">
-                <circle cx="40" cy="40" r="30" fill="none" stroke="#1e1e1e" stroke-width="8"/>
-                <circle cx="40" cy="40" r="30" fill="none" stroke="#2ecc71" stroke-width="8" stroke-dasharray="0 188.5" stroke-linecap="round" id="arc-b"/>
-              </svg>
-              <div class="acc-num" id="num-b">&#8212;</div>
-            </div>
-            <div class="acc-lbl">Accuracy</div>
+
+          <div id="opening-lbl"></div>
+          <div id="graph-wrap"><svg id="eval-svg" height="120"></svg></div>
+
+          <!-- Classification breakdown (white | icon | black) -->
+          <div id="rev-class-table" class="rev-ctable"></div>
+
+          <!-- Game rating + phase summary -->
+          <div id="rev-meta" class="rev-meta"></div>
+
+          <button id="btn-start-review" class="rev-start-btn" onclick="startReview()">&#9654;&nbsp;Start Review</button>
+
+          <div id="export-row">
+            <button class="exp-btn" onclick="exportPGN()">Export PGN</button>
+            <button class="exp-btn" onclick="copyFen()">Copy FEN</button>
           </div>
         </div>
-        <div id="opening-lbl"></div>
-        <div class="badge-grp" id="grp-w"><div class="bgt" id="bgt-w">You (White)</div><div class="bgr" id="bdg-w"></div></div>
-        <div class="badge-grp" id="grp-b" style="margin-bottom:12px"><div class="bgt" id="bgt-b">Engine (Black)</div><div class="bgr" id="bdg-b"></div></div>
-        <div id="export-row">
-          <button class="exp-btn" onclick="exportPGN()">Export PGN</button>
-          <button class="exp-btn" onclick="copyFen()">Copy FEN</button>
-        </div>
-        <div id="graph-wrap"><svg id="eval-svg" height="160"></svg></div>
       </div>
 
       <!-- MOVES TAB -->
@@ -433,16 +456,18 @@ var PUNI = {
 };
 var PVAL = {'p':1,'n':3,'b':3,'r':5,'q':9,'P':1,'N':3,'B':3,'R':5,'Q':9};
 var CCLR = {
-  'Brilliant':{bg:'#f39c12',tx:'#000'},'Best':{bg:'#2ecc71',tx:'#000'},
-  'Excellent':{bg:'#1abc9c',tx:'#000'},'Good':{bg:'#3498db',tx:'#fff'},
-  'Inaccuracy':{bg:'#f1c40f',tx:'#000'},'Mistake':{bg:'#e67e22',tx:'#fff'},
-  'Blunder':{bg:'#e74c3c',tx:'#fff'}
+  'Brilliant':{bg:'#26c2a3',tx:'#fff'},'Great':{bg:'#749bbf',tx:'#fff'},
+  'Best':{bg:'#81b64c',tx:'#fff'},'Excellent':{bg:'#81b64c',tx:'#fff'},
+  'Good':{bg:'#a3b18a',tx:'#15200a'},'Book':{bg:'#a88865',tx:'#fff'},
+  'Inaccuracy':{bg:'#f7c631',tx:'#3a2c00'},'Mistake':{bg:'#e58f2a',tx:'#fff'},
+  'Miss':{bg:'#ee6b55',tx:'#fff'},'Blunder':{bg:'#ca3431',tx:'#fff'}
 };
 var CSYM = {
-  'Brilliant':'!!','Best':'\u2713','Excellent':'\u2605',
-  'Good':'\u00b7','Inaccuracy':'?!','Mistake':'?','Blunder':'??'
+  'Brilliant':'!!','Great':'!','Best':'\u2605','Excellent':'\u2713',
+  'Good':'\u2713','Book':'\u265f','Inaccuracy':'?!','Mistake':'?',
+  'Miss':'\u2717','Blunder':'??'
 };
-var CORD = ['Brilliant','Best','Excellent','Good','Inaccuracy','Mistake','Blunder'];
+var CORD = ['Brilliant','Great','Best','Excellent','Good','Book','Inaccuracy','Mistake','Miss','Blunder'];
 var TC = [{ms:60000,inc:0},{ms:300000,inc:3000},{ms:600000,inc:0}];
 
 /* ===== STATE ===== */
@@ -949,11 +974,17 @@ async function pollState(){
   }
   if(!st.game_over){ endModalShown=false; }
 
-  if(st.draw_offer&&st.draw_offer.pending&&!prevDraw){
+  // Only show the incoming-offer modal for a draw offered BY THE ENGINE.
+  // (Your own pending offer must not pop up as if the engine offered it.)
+  var humanColor=st.human_side===1?'w':'b';
+  if(st.draw_offer&&st.draw_offer.pending&&st.draw_offer.offered_by!==humanColor&&!prevDraw){
     prevDraw=true;
     document.getElementById('draw-modal').classList.add('vis');
   }
-  if(!st.draw_offer||!st.draw_offer.pending) prevDraw=false;
+  if(!st.draw_offer||!st.draw_offer.pending){
+    prevDraw=false;
+    document.getElementById('draw-modal').classList.remove('vis');
+  }
 }
 setInterval(pollState,400);
 
@@ -1075,9 +1106,11 @@ function populateModalAnalysis(report){
     else if(won) flavEl.textContent='Victory! You capitalized on the engine\'s mistakes.';
     else flavEl.textContent='A hard-fought draw!';
   }
+  var humanAcc=(st&&st.human_side===-1)?report.black_accuracy:report.white_accuracy;
   var statsEl=document.getElementById('modal-quick-stats');
   if(statsEl){
-    statsEl.innerHTML='<div class="stat-pill">'+be+' Best</div>'+
+    statsEl.innerHTML=(humanAcc!=null?'<div class="stat-pill">'+humanAcc.toFixed(1)+'% Accuracy</div>':'')+
+                       '<div class="stat-pill">'+be+' Best</div>'+
                        '<div class="stat-pill">'+ms+' Mistakes</div>'+
                        '<div class="stat-pill">'+bl+' Blunders</div>';
   }
@@ -1112,13 +1145,23 @@ function startAnalysisSSE(){
     }catch(ex){}
   };
   sseEv.onerror=function(){ sseEv.close(); sseEv=null; setTimeout(fetchAndRenderAnalysis,2000); };
+  // Robust completion: poll the report until it is complete, independent of the
+  // SSE 'done' event (which can be missed when analysis finishes very quickly).
+  _analPolls=0;
+  fetchAndRenderAnalysis();
 }
 
+var _analPolls=0;
 async function fetchAndRenderAnalysis(){
   try{
     var resp=await fetch('/api/analysis_report');
     var report=await resp.json();
-    if(report.status==='running'){ setTimeout(fetchAndRenderAnalysis,1500); return; }
+    if(report.status!=='complete'){
+      if(_analPolls++<1000) setTimeout(fetchAndRenderAnalysis,1200);
+      return;
+    }
+    _analPolls=0;
+    if(sseEv){ sseEv.close(); sseEv=null; }
     renderAnalysisReport(report);
   }catch(e){ setTimeout(fetchAndRenderAnalysis,2000); }
 }
@@ -1127,8 +1170,11 @@ function renderAnalysisReport(r){
   analRpt=r;
   document.getElementById('prog-bar').style.width='100%';
   document.getElementById('anal-plbl').textContent='Analysis complete!';
+  var isWhite=!(gState&&gState.human_side===-1);
+  setRevPlayers(isWhite);
   renderAccuracy(r);
-  renderBadges(r);
+  renderClassTable(r);
+  renderMeta(r);
   // Single move list render path — analysis data overlaid on history
   if(gState&&gState.history) renderMovesWithAnalysis(gState.history,r);
   renderGraph(r);
@@ -1141,68 +1187,103 @@ function renderAnalysisReport(r){
   if(r.opening_name&&openEl) openEl.textContent=r.opening_name;
   else api('/api/opening_name').then(function(on){ if(on&&on.opening&&openEl) openEl.textContent=on.opening; });
 
-  document.getElementById('acc-cards').classList.add('show');
-  document.getElementById('grp-w').classList.add('show');
-  document.getElementById('grp-b').classList.add('show');
+  document.getElementById('anal-loading').style.display='none';
+  document.getElementById('rev-report').classList.add('show');
   document.getElementById('export-row').classList.add('show');
   document.getElementById('graph-wrap').classList.add('show');
 
-  // Update accuracy card labels based on who played which color
-  if(gState&&gState.human_side!=null){
-    var isWhite=gState.human_side===1;
-    document.getElementById('acc-who-w').textContent=isWhite?'You (White)':'Engine (White)';
-    document.getElementById('acc-who-b').textContent=isWhite?'Engine (Black)':'You (Black)';
-    document.getElementById('bgt-w').textContent=isWhite?'You (White)':'Engine (White)';
-    document.getElementById('bgt-b').textContent=isWhite?'Engine (Black)':'You (Black)';
-  }
-
   if(r.critical_moment!=null) setTimeout(function(){ scrollToMv(r.critical_moment); },600);
+}
+
+function setRevPlayers(isWhite){
+  var nW=document.getElementById('rev-name-w'),nB=document.getElementById('rev-name-b');
+  var aW=document.getElementById('rev-av-w'),aB=document.getElementById('rev-av-b');
+  var pW=document.getElementById('revp-w'),pB=document.getElementById('revp-b');
+  if(nW) nW.textContent=isWhite?'You':'Engine';
+  if(nB) nB.textContent=isWhite?'Engine':'You';
+  if(aW) aW.textContent=isWhite?'Y':'E';
+  if(aB) aB.textContent=isWhite?'E':'Y';
+  if(pW) pW.classList.toggle('you',isWhite);
+  if(pB) pB.classList.toggle('you',!isWhite);
 }
 
 function resetAnalUI(){
   document.getElementById('prog-bar').style.width='0%';
   document.getElementById('anal-plbl').textContent='Waiting for game to end...';
-  document.getElementById('acc-cards').classList.remove('show');
-  document.getElementById('grp-w').classList.remove('show');
-  document.getElementById('grp-b').classList.remove('show');
+  var al=document.getElementById('anal-loading'); if(al) al.style.display='';
+  var rr=document.getElementById('rev-report'); if(rr) rr.classList.remove('show');
   document.getElementById('export-row').classList.remove('show');
   document.getElementById('graph-wrap').classList.remove('show');
-  document.getElementById('opening-lbl').textContent='';
+  var ol=document.getElementById('opening-lbl'); if(ol) ol.textContent='';
   document.getElementById('moves-body').innerHTML='<p style="color:var(--text-muted);font-size:13px;padding:8px 4px">No moves yet.</p>';
   document.getElementById('eval-svg').innerHTML='';
+  fClf=null;
 }
 
-/* ===== ACCURACY RINGS ===== */
+/* ===== ACCURACY (big numbers) ===== */
 function renderAccuracy(r){
-  function setRing(arcId,numId,acc){
-    var arc=document.getElementById(arcId),num=document.getElementById(numId);
-    if(acc==null){ num.textContent='\u2014'; return; }
-    var circ=2*Math.PI*30,dash=(acc/100)*circ;
-    arc.setAttribute('stroke-dasharray',dash.toFixed(1)+' '+circ.toFixed(1));
-    var clr=acc>=90?'#2ecc71':acc>=70?'#e8a23a':'#e74c3c';
-    arc.setAttribute('stroke',clr); num.textContent=acc.toFixed(1)+'%'; num.style.color=clr;
+  function setAcc(id,acc){
+    var el=document.getElementById(id); if(!el) return;
+    if(acc==null){ el.textContent='\u2014'; el.style.color='#fff'; return; }
+    el.textContent=acc.toFixed(1);
+    el.style.color=acc>=80?'#81b64c':acc>=60?'#e8a23a':'#e74c3c';
   }
-  setRing('arc-w','num-w',r.white_accuracy);
-  setRing('arc-b','num-b',r.black_accuracy);
+  setAcc('rev-acc-w',r.white_accuracy);
+  setAcc('rev-acc-b',r.black_accuracy);
 }
 
-/* ===== BADGE ROWS ===== */
-function renderBadges(r){
-  function buildRow(stats,id){
-    var el=document.getElementById(id); el.innerHTML='';
-    CORD.forEach(function(clf){
-      var cnt=(stats[clf.toLowerCase()]||0);
-      var btn=document.createElement('button');
-      btn.className='clf-pill'+(cnt===0?' dim':'');
-      if(cnt>0){ var c=CCLR[clf]; btn.style.background=c.bg; btn.style.color=c.tx; }
-      btn.textContent=cnt+' '+(CSYM[clf]||'?');
-      btn.title=cnt+' '+clf;
-      (function(c){ btn.addEventListener('click',function(){ fClf=fClf===c?null:c; if(gState&&gState.history) renderMovesWithAnalysis(gState.history,analRpt); }); })(clf);
-      el.appendChild(btn);
-    });
-  }
-  buildRow(r.white_stats||{},'bdg-w');
-  buildRow(r.black_stats||{},'bdg-b');
+/* ===== CLASSIFICATION TABLE (white | icon | black), clickable to filter ===== */
+function renderClassTable(r){
+  var el=document.getElementById('rev-class-table'); if(!el) return;
+  el.innerHTML='';
+  var ws=r.white_stats||{}, bs=r.black_stats||{};
+  CORD.forEach(function(clf){
+    var key=clf.toLowerCase();
+    var w=ws[key]||0, b=bs[key]||0;
+    var c=CCLR[clf]||{bg:'#444',tx:'#fff'};
+    var row=document.createElement('div');
+    row.className='ctrow'+((w===0&&b===0)?' zero':'')+(fClf===clf?' sel':'');
+    row.innerHTML='<span class="ct-label">'+clf+'</span>'
+      +'<span class="ct-w" style="color:'+(w?c.bg:'var(--text-muted)')+'">'+w+'</span>'
+      +'<span class="ct-ic" style="background:'+c.bg+';color:'+c.tx+'">'+(CSYM[clf]||'')+'</span>'
+      +'<span class="ct-b" style="color:'+(b?c.bg:'var(--text-muted)')+'">'+b+'</span>';
+    (function(cl){ row.addEventListener('click',function(){
+      fClf=(fClf===cl)?null:cl;
+      renderClassTable(analRpt);
+      switchTab('moves');
+      if(gState&&gState.history) renderMovesWithAnalysis(gState.history,analRpt);
+    }); })(clf);
+    el.appendChild(row);
+  });
+}
+
+/* ===== GAME RATING + PHASE SUMMARY ===== */
+function renderMeta(r){
+  var el=document.getElementById('rev-meta'); if(!el) return;
+  var wr=(r.white_rating!=null)?r.white_rating:'\u2014';
+  var br=(r.black_rating!=null)?r.black_rating:'\u2014';
+  var html='<div class="metarow"><span class="ml">Game Rating</span>'
+    +'<span class="meta-val">'+wr+'</span><span class="meta-val">'+br+'</span></div>';
+  [['opening','Opening'],['middlegame','Middlegame'],['endgame','Endgame']].forEach(function(p){
+    var wv=(r.white_phases||{})[p[0]], bv=(r.black_phases||{})[p[0]];
+    html+='<div class="metarow"><span class="ml">'+p[1]+'</span>'+phaseDot(wv)+phaseDot(bv)+'</div>';
+  });
+  el.innerHTML=html;
+}
+function phaseDot(acc){
+  if(acc==null) return '<span class="meta-dot" style="background:transparent;color:var(--text-muted)">\u2013</span>';
+  var clr,sym;
+  if(acc>=90){clr='#81b64c';sym='\u2605';}
+  else if(acc>=75){clr='#81b64c';sym='\u2713';}
+  else if(acc>=55){clr='#f7c631';sym='?!';}
+  else{clr='#ca3431';sym='??';}
+  return '<span class="meta-dot" style="background:'+clr+';color:#fff" title="'+acc.toFixed(1)+'% accuracy">'+sym+'</span>';
+}
+
+/* ===== START REVIEW \u2014 jump into move-by-move stepping ===== */
+function startReview(){
+  switchTab('moves');
+  if(gState&&gState.history&&gState.history.length>0){ navigateTo(0); }
 }
 
 /* ===== SINGLE MOVE LIST IMPLEMENTATION =====
@@ -1210,10 +1291,7 @@ function renderBadges(r){
    renderMovesWithAnalysis — after game ends, analysis data overlaid
    Both write into #moves-body. There is only ONE renderer in use at a time.
 */
-function badgeAbbr(cls){
-  var map={Brilliant:'!!',Best:'\u2713',Excellent:'\u2605',Good:'\u00b7',Inaccuracy:'?!',Mistake:'?',Blunder:'??'};
-  return map[cls]||(cls?cls[0]:'');
-}
+function badgeAbbr(cls){ return CSYM[cls]||(cls?cls[0]:''); }
 
 function renderMovesLive(history){
   // Called during live game — no click handlers yet (game not over)
