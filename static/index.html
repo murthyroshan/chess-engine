@@ -127,6 +127,9 @@ select{font-family:inherit}
 .rev-accbox{transition:color .2s}
 button:focus-visible,.tc-pill:focus-visible,.tab-btn:focus-visible,.ctrl-card:focus-visible{outline:2px solid var(--accent-green);outline-offset:2px}
 
+.rev-coach{display:flex;align-items:center;gap:11px;background:var(--bg-base);border:1px solid var(--border);border-radius:12px;padding:12px 13px;margin-bottom:14px}
+.rev-coach-av{width:36px;height:36px;border-radius:50%;background:var(--accent-green);display:flex;align-items:center;justify-content:center;font-size:17px;color:#fff;flex-shrink:0}
+.rev-coach-msg{font-size:13px;color:var(--text-secondary);line-height:1.45}
 .rev-players{display:flex;gap:10px;margin-bottom:14px}
 .rev-player{flex:1;background:var(--bg-base);border:1px solid var(--border);border-radius:14px;padding:14px 8px 12px;display:flex;flex-direction:column;align-items:center;gap:7px;transition:border-color .15s,transform .15s}
 .rev-player.you{border-color:rgba(129,182,76,.4)}
@@ -346,6 +349,8 @@ button:focus-visible,.tc-pill:focus-visible,.tab-btn:focus-visible,.ctrl-card:fo
         </div>
 
         <div id="rev-report">
+          <!-- Coach headline -->
+          <div class="rev-coach"><div class="rev-coach-av">&#9733;</div><div class="rev-coach-msg" id="rev-coach-msg"></div></div>
           <!-- Players + accuracy -->
           <div class="rev-players">
             <div class="rev-player" id="revp-w">
@@ -1234,6 +1239,7 @@ function renderAnalysisReport(r){
   document.getElementById('anal-plbl').textContent='Analysis complete!';
   var isWhite=!(gState&&gState.human_side===-1);
   setRevPlayers(isWhite);
+  setRevHeadline(r);
   renderAccuracy(r);
   renderClassTable(r);
   renderMeta(r);
@@ -1257,6 +1263,30 @@ function renderAnalysisReport(r){
   if(r.critical_moment!=null) setTimeout(function(){ scrollToMv(r.critical_moment); },600);
 }
 
+function setRevHeadline(r){
+  var el=document.getElementById('rev-coach-msg'); if(!el) return;
+  var st=gState;
+  var isB=(st&&st.human_side===-1);
+  var acc=isB?r.black_accuracy:r.white_accuracy;
+  var stats=(isB?r.black_stats:r.white_stats)||{};
+  var bl=stats.blunder||0, ms=stats.mistake||0, br=stats.brilliant||0, miss=stats.miss||0;
+  var won=null;
+  if(st){
+    if(st.result==='White wins') won=(st.human_side===1);
+    else if(st.result==='Black wins') won=(st.human_side===-1);
+    else if(st.result==='Draw') won='draw';
+  }
+  var accTxt=(acc!=null)?(' '+acc.toFixed(0)+'% accuracy.'):'';
+  var msg;
+  if(br>0) msg="Brilliant! You found a stunning resource this game."+accTxt;
+  else if(won===true && bl===0 && ms===0) msg="Flawless — you gave the engine no chances."+accTxt;
+  else if(won===true) msg="Nice win! You converted your chances well."+accTxt;
+  else if(won==='draw') msg="A hard-fought draw — well held."+accTxt;
+  else if(won===false && (bl>0||miss>0)) msg="You stood well, then it slipped away — let's find where."+accTxt;
+  else if(won===false) msg="The engine outplayed you this time. Review the key moments below."+accTxt;
+  else msg="Game reviewed — step through the moves to see the turning points."+accTxt;
+  el.textContent=msg;
+}
 function setRevPlayers(isWhite){
   var nW=document.getElementById('rev-name-w'),nB=document.getElementById('rev-name-b');
   var aW=document.getElementById('rev-av-w'),aB=document.getElementById('rev-av-b');
