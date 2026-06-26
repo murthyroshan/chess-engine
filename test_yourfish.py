@@ -14,7 +14,7 @@ from yourfish import (
     Board, Move, SearchState, EMPTY, wP, wN, wB, wR, wQ, wK,
     bP, bN, bB, bR, bQ, bK,
     make_move, unmake_move, legal_moves, is_in_check,
-    evaluate, search, parse_human_move,
+    evaluate, search, parse_human_move, static_exchange_eval,
     sq, rank_of, file_of, square_name, square_from_name,
 )
 
@@ -129,6 +129,26 @@ print("-- is_in_check: no king on board --")
 b_nk = Board()
 b_nk.parse_fen("8/8/8/8/8/8/8/8 w - - 0 1")
 check("No king is not in check", not is_in_check(b_nk, 1))
+
+# ----------------------------------------------------------------
+print("-- Static Exchange Evaluation (SEE) --")
+def see_of(fen, uci):
+    bb = Board(); bb.parse_fen(fen)
+    mv = parse_human_move(uci, bb)
+    return static_exchange_eval(bb, mv) if mv else None
+# Free pawn capture (undefended) -> +pawn
+check("SEE free pawn = 100", see_of("4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1", "e4d5") == 100,
+      str(see_of("4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1", "e4d5")))
+# Queen takes a pawn defended by a pawn -> heavy loss
+check("SEE Qxp (defended) < 0", see_of("4k3/8/4p3/3p4/8/8/8/3QK3 w - - 0 1", "d1d5") < 0,
+      str(see_of("4k3/8/4p3/3p4/8/8/8/3QK3 w - - 0 1", "d1d5")))
+# Rook takes an undefended knight -> +knight
+check("SEE Rxn (undefended) = 320", see_of("4k3/8/8/3n4/8/8/8/3RK3 w - - 0 1", "d1d5") == 320,
+      str(see_of("4k3/8/8/3n4/8/8/8/3RK3 w - - 0 1", "d1d5")))
+# SEE must restore the board exactly (no side effects)
+_b = Board(); _b.parse_fen("4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1"); _fen0 = _b.to_fen()
+_mv = parse_human_move("e4d5", _b); static_exchange_eval(_b, _mv)
+check("SEE leaves board unchanged", _b.to_fen() == _fen0, _b.to_fen())
 
 # ----------------------------------------------------------------
 print("-- Search depth 3 (with SearchState) --")

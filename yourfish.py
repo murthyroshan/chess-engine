@@ -795,6 +795,83 @@ def unmake_null_move_v2(board,old_ep,old_key):
     board.side=-board.side; board.ep_square=old_ep; board.zobrist_key=old_key
 
 
+# ============================================================
+# STATIC EXCHANGE EVALUATION (SEE)
+# ============================================================
+
+_SEE_VAL={abs(wP):100,abs(wN):320,abs(wB):330,abs(wR):500,abs(wQ):900,abs(wK):20000}
+
+def _least_valuable_attacker(mb,sq,side):
+    """Lowest-value `side` piece attacking `sq` given current occupancy in `mb`.
+    Returns (from_square, piece) or (None, None). X-ray attackers are revealed
+    naturally because the caller removes captured pieces from `mb` between calls."""
+    # Pawns are always the cheapest attacker — return immediately if present.
+    if side==1:
+        if mb[sq+9]==wP: return sq+9,wP
+        if mb[sq+11]==wP: return sq+11,wP
+    else:
+        if mb[sq-9]==bP: return sq-9,bP
+        if mb[sq-11]==bP: return sq-11,bP
+    kn=wN if side==1 else bN
+    for d in KNIGHT_DIRS:
+        if mb[sq+d]==kn: return sq+d,kn
+    best_from=None; best_val=1<<30; best_pc=None
+    bish=wB if side==1 else bB; qn=wQ if side==1 else bQ
+    for d in BISHOP_DIRS:
+        t=sq+d
+        while True:
+            v=mb[t]
+            if v==OFF_BOARD: break
+            if v!=EMPTY:
+                if v==bish or v==qn:
+                    val=_SEE_VAL[abs(v)]
+                    if val<best_val: best_val=val; best_from=t; best_pc=v
+                break
+            t+=d
+    rk=wR if side==1 else bR
+    for d in ROOK_DIRS:
+        t=sq+d
+        while True:
+            v=mb[t]
+            if v==OFF_BOARD: break
+            if v!=EMPTY:
+                if v==rk or v==qn:
+                    val=_SEE_VAL[abs(v)]
+                    if val<best_val: best_val=val; best_from=t; best_pc=v
+                break
+            t+=d
+    if best_from is not None: return best_from,best_pc
+    kg=wK if side==1 else bK
+    for d in KING_DIRS:
+        if mb[sq+d]==kg: return sq+d,kg
+    return None,None
+
+def _see_recurse(mb,sq,side):
+    frm,pc=_least_valuable_attacker(mb,sq,side)
+    if frm is None: return 0
+    captured=mb[sq]
+    capval=_SEE_VAL.get(abs(captured),0)
+    mb[sq]=pc; mb[frm]=EMPTY
+    gain=capval-_see_recurse(mb,sq,-side)
+    mb[frm]=pc; mb[sq]=captured       # restore
+    return gain if gain>0 else 0      # side need not recapture into a loss
+
+def static_exchange_eval(board,move):
+    """Centipawn result of the capture sequence on move.to_sq. Positive = the
+    capture wins material, negative = it loses material. En-passant and
+    promotions are not modelled (returns 0 = neutral)."""
+    if move.is_en_passant or move.promotion!=EMPTY or move.captured==EMPTY:
+        return 0
+    mb=board.mailbox
+    frm=move.from_sq; to=move.to_sq; captured=move.captured; moving=move.piece
+    capval=_SEE_VAL.get(abs(captured),0)
+    side=1 if moving>0 else -1
+    mb[to]=moving; mb[frm]=EMPTY
+    score=capval-_see_recurse(mb,to,-side)
+    mb[to]=captured; mb[frm]=moving   # restore
+    return score
+
+
 def quiescence(state,board,alpha,beta):
     state.nodes_searched+=1; _init_zobrist(board)
     stand_pat=evaluate(board,quiescence=True)*board.side
@@ -805,6 +882,9 @@ def quiescence(state,board,alpha,beta):
     captures.sort(key=mvv_lva,reverse=True)
     side=board.side
     for move in captures:
+        # SEE pruning: skip captures that lose material in the exchange sequence.
+        if move.captured!=EMPTY and move.promotion==EMPTY and not move.is_en_passant:
+            if static_exchange_eval(board,move)<0: continue
         cv=abs(PIECE_VALUES.get(move.captured,0)) if move.captured!=EMPTY else 900
         if stand_pat+cv+200<alpha: continue
         make_move_v2(board,move)
