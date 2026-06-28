@@ -10,12 +10,15 @@ import io
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8',
                               errors='replace', line_buffering=True)
 
+import threading
+
 from yourfish import (
     Board, Move, SearchState, EMPTY, wP, wN, wB, wR, wQ, wK,
     bP, bN, bB, bR, bQ, bK,
     make_move, unmake_move, legal_moves, is_in_check,
     evaluate, search, parse_human_move, static_exchange_eval,
     sq, rank_of, file_of, square_name, square_from_name,
+    TimeManager,
 )
 
 PASS = 0
@@ -188,6 +191,24 @@ make_move(b10, mv_d4)
 m1 = search(b10, 3, state=s1)
 m2 = search(b10, 3, state=s2)
 check("Both states produce a move", m1 is not None and m2 is not None)
+
+# ----------------------------------------------------------------
+print("-- Time-out never yields an illegal/null move (regression: bestmove 0000) --")
+# An already-expired time budget must still produce a legal move, not None
+# (None -> "bestmove 0000" -> instant forfeit). Covers the depth-1 interruption.
+b11 = Board()
+# Non-book middlegame position so the opening-book shortcut can't bypass search.
+b11.parse_fen("r3k2r/pppq1ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPPQ1PPP/R3K2R w KQkq - 0 8")
+_ev = threading.Event()
+_ev.set()  # force should_stop() True immediately
+tm_expired = TimeManager(0.0, _ev)
+mv_to = search(b11, 5, tm=tm_expired, state=SearchState())
+check("Expired time budget still returns a move", mv_to is not None, str(mv_to))
+if mv_to is not None:
+    legal = legal_moves(b11)
+    check("Returned move under time pressure is legal",
+          any(m.from_sq == mv_to.from_sq and m.to_sq == mv_to.to_sq
+              and m.promotion == mv_to.promotion for m in legal), str(mv_to))
 
 # ----------------------------------------------------------------
 print()

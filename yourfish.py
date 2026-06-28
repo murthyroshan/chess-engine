@@ -980,9 +980,12 @@ def iterative_deepening(board,max_depth,tm=None,state=None):
                 if is_in_check(board,side): unmake_move_v2(board,move); continue
                 val=-alphabeta(state,board,depth-1,-beta,-alpha,1,True,tm)
                 unmake_move_v2(board,move)
-                if tm and tm.should_stop(): break
+                # Record the just-completed move BEFORE honoring a time-out, so an
+                # interrupted depth (especially depth 1's first move) never leaves
+                # us with no move to play (which would emit an illegal "bestmove 0000").
                 if val>score: score=val; depth_best=move
                 if score>alpha: alpha=score
+                if tm and tm.should_stop(): break
             if tm and tm.should_stop(): break
             if score<=orig_a and orig_a>-INF: alpha=-INF; continue
             if score>=orig_b and orig_b<INF: beta=INF; continue
@@ -993,6 +996,9 @@ def iterative_deepening(board,max_depth,tm=None,state=None):
         nps=int(nodes/dt) if dt>0 else 0
         print(f"  depth {depth:2d} | {str(best_move):6s} | score {(prev_score if side==1 else -prev_score):+6d}cp | {nodes:>8,d} nodes | {dt:.2f}s | {nps:,} n/s")
     print(f"  --- total nodes: {state.nodes_searched:,} ---")
+    if best_move is None:
+        lm=legal_moves(board)
+        if lm: best_move=lm[0]
     return best_move
 
 
