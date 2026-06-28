@@ -45,6 +45,7 @@ from yourfish import (
     TimeManager, compute_zobrist,
     is_square_attacked,
     analyse_position,
+    static_exchange_eval,
 )
 
 # ---------------------------------------------------------------------------
@@ -131,6 +132,7 @@ _analysis: dict = {
     "black_stats": _empty_stats(),
     "opening_name": None,
     "critical_moment": None,
+    "turning_points": [],
     "moves": [],
 }
 _analysis_lock = threading.Lock()
@@ -889,6 +891,7 @@ def undo_route():
             _analysis["white_stats"] = _empty_stats()
             _analysis["black_stats"] = _empty_stats()
             _analysis["critical_moment"] = None
+            _analysis["turning_points"] = []
             _analysis["opening_name"] = None
 
         return jsonify(build_state(game))
@@ -1156,6 +1159,63 @@ def _phase_of(fen: str, move_number: int) -> str:
     return "middlegame"
 
 
+def _select_turning_points(move_drops, limit: int = 3, min_drop: float = 15.0) -> list:
+    """Pick the moves that most changed the game's direction.
+
+    move_drops - list of (move_index, win%_drop) for every analysed move.
+    A turning point is a move that lost at least `min_drop` win%; the `limit`
+    biggest such drops are returned, in play order, for eval-graph markers.
+    """
+    significant = [(i, d) for (i, d) in move_drops if d is not None and d >= min_drop]
+    significant.sort(key=lambda t: t[1], reverse=True)
+    return sorted(i for i, _ in significant[:limit])
+
+
+def _detect_sacrifice(fen_before: str, played_uci: str, wp_after: float) -> bool:
+    """True if the played move is a *real* material sacrifice that keeps the
+    moving side well-placed (win% >= 50 afterwards). Sharper than the old
+    pawn-defender-only test — it now recognises two kinds of sac:
+
+      - a capture that loses material in the exchange sequence (SEE < 0), e.g.
+        an exchange sac RxN where the rook is lost for a knight; and
+      - a quiet move of a >= minor piece onto a square where the opponent can
+        win it (attacked by an enemy pawn, or attacked and undefended).
+
+    Pure given the FEN — used by the analysis worker and covered by tests.
+    """
+    if wp_after < 50.0:
+        return False
+    try:
+        b = Board(); b.parse_fen(fen_before)
+        mv = parse_human_move(played_uci, b)
+        if mv is None:
+            return False
+        piece = b.mailbox[mv.from_sq]
+        if _PIECE_VALUE_CP.get(piece, 0) < 300:
+            return False                       # only >= minor pieces count
+        if mv.captured != EMPTY:
+            # A capture is a sac only if the exchange sequence loses material.
+            return static_exchange_eval(b, mv) < 0
+        # Quiet move: did we plant a valuable piece where it can be won?
+        own = b.side                           # 1=white, -1=black (mover)
+        enemy = -own
+        make_move_v2(b, mv)
+        try:
+            to = mv.to_sq
+            enemy_pawn = bP if enemy == -1 else wP
+            pdirs = (-9, -11) if enemy == -1 else (9, 11)
+            pawn_attacks = any(b.mailbox[to + d] == enemy_pawn for d in pdirs)
+            enemy_attacks = is_square_attacked(b, to, enemy)
+            own_defends = is_square_attacked(b, to, own)
+        finally:
+            unmake_move_v2(b, mv)
+        if pawn_attacks:
+            return True                        # given up for (at most) a pawn
+        return enemy_attacks and not own_defends
+    except Exception:
+        return False
+
+
 def _classify(played_is_best: bool, drop: float, before_wp: float, after_wp: float,
               second_gap: float, is_sacrifice: bool, is_book: bool) -> str:
     """chess.com-style classification driven by win-% drop (0..100).
@@ -1171,6 +1231,10 @@ def _classify(played_is_best: bool, drop: float, before_wp: float, after_wp: flo
     if played_is_best:
         if is_sacrifice and after_wp >= 50.0:
             return "Brilliant"
+        # Only-move: the best move is the *sole* move that holds — every
+        # alternative collapses by >= 30 win%. Finding it is "Great".
+        if second_gap >= 30.0:
+            return "Great"
         return "Best"
     if drop <= 2.0:
         # Nearly as good as the top move. If it was the only strong option
@@ -1214,13 +1278,35 @@ def _analyze_one(fen: str, state) -> dict:
             pv_line = " ".join(pv_parts)
         except Exception:
             pv_line = best_uci
-        second_score = results[1]["score"] if len(results) > 1 else None
+        # Second-best line (multi-PV). Surfaced in the report as "also good".
+        second_score = second_uci = second_san = second_pv_line = None
+        if len(results) > 1:
+            second = results[1]
+            second_score = second["score"]
+            second_uci = str(second["move"])
+            b3 = Board(); b3.parse_fen(fen)
+            try:
+                second_san = to_san(b3, second["move"])
+            except Exception:
+                second_san = second_uci
+            try:
+                pv_board2 = Board(); pv_board2.parse_fen(fen)
+                pv_parts2 = []
+                for pv_move in second["pv"][:5]:
+                    pv_parts2.append(to_san(pv_board2, pv_move))
+                    make_move_v2(pv_board2, pv_move)
+                second_pv_line = " ".join(pv_parts2)
+            except Exception:
+                second_pv_line = second_uci
         return {"score": best["score"], "best_uci": best_uci,
-                "best_san": best_san, "pv_line": pv_line, "second_score": second_score}
+                "best_san": best_san, "pv_line": pv_line,
+                "second_score": second_score, "second_uci": second_uci,
+                "second_san": second_san, "second_pv_line": second_pv_line}
     # No legal move: checkmate (huge loss for side to move) or stalemate (0).
     score = (-1000000 if is_in_check(b, b.side) else 0) * (1 if b.side == 1 else -1)
     return {"score": score, "best_uci": None, "best_san": None,
-            "pv_line": None, "second_score": None}
+            "pv_line": None, "second_score": None, "second_uci": None,
+            "second_san": None, "second_pv_line": None}
 
 
 def _reset_precomp(gen: str) -> None:
@@ -1307,6 +1393,7 @@ def _run_analysis_worker(positions: list) -> None:
             _analysis["white_rating"] = None
             _analysis["black_rating"] = None
             _analysis["critical_moment"] = None
+            _analysis["turning_points"] = []
             _analysis["opening_name"] = None
             _analysis["white_accuracy"] = None
             _analysis["black_accuracy"] = None
@@ -1315,10 +1402,12 @@ def _run_analysis_worker(positions: list) -> None:
         white_phase_drops = {"opening": [], "middlegame": [], "endgame": []}
         black_phase_drops = {"opening": [], "middlegame": [], "endgame": []}
         max_swing, critical_idx = 0, None
+        turning_drops = []          # (move_index, win%_drop) for turning points
         brilliant_count = 0
         _BRILLIANT_CAP = 2
 
         search_scores, second_scores, best_ucis, best_sans, pv_lines = [], [], [], [], []
+        second_ucis, second_sans, second_pv_lines = [], [], []
 
         # ---- PASS 1: search every position (reuse the live pre-compute cache) ----
         for idx, pos in enumerate(_analysis["moves"]):
@@ -1336,10 +1425,14 @@ def _run_analysis_worker(positions: list) -> None:
                 search_scores.append(r["score"]); best_ucis.append(r["best_uci"])
                 best_sans.append(r["best_san"]); pv_lines.append(r["pv_line"])
                 second_scores.append(r.get("second_score"))
+                second_ucis.append(r.get("second_uci"))
+                second_sans.append(r.get("second_san"))
+                second_pv_lines.append(r.get("second_pv_line"))
             except Exception as e:
                 print(f"  [Analysis] Error pos {idx}: {e}")
                 search_scores.append(None); best_ucis.append(None)
                 best_sans.append(None); pv_lines.append(None); second_scores.append(None)
+                second_ucis.append(None); second_sans.append(None); second_pv_lines.append(None)
 
             try:
                 _sse_queue.put_nowait(json.dumps({
@@ -1408,19 +1501,7 @@ def _run_analysis_worker(positions: list) -> None:
             # square defended by an enemy pawn, position still good afterwards.
             is_sacrifice = False
             if played_is_best and drop <= 2.0 and not is_book and brilliant_count < _BRILLIANT_CAP:
-                try:
-                    b = Board(); b.parse_fen(pos["fen_before"])
-                    mo = parse_human_move(played_uci, b)
-                    if mo:
-                        pm = b.mailbox[mo.from_sq]
-                        pv2 = _PIECE_VALUE_CP.get(pm, 0)
-                        if pv2 >= 300 and mo.captured == EMPTY:
-                            ep_p = bP if b.side == 1 else wP
-                            pdirs = (-9, -11) if b.side == 1 else (9, 11)
-                            if any(b.mailbox[mo.to_sq + d] == ep_p for d in pdirs):
-                                is_sacrifice = (wp_after >= 50.0)
-                except Exception:
-                    pass
+                is_sacrifice = _detect_sacrifice(pos["fen_before"], played_uci, wp_after)
 
             clf = _classify(played_is_best, drop, wp_before, wp_after,
                             second_gap, is_sacrifice, is_book)
@@ -1432,6 +1513,7 @@ def _run_analysis_worker(positions: list) -> None:
             swing = abs(next_score - best_score)
             if swing > max_swing:
                 max_swing = swing; critical_idx = idx
+            turning_drops.append((idx, drop))
 
             # Accuracy & phase ratings (book moves excluded — they're "free").
             phase = _phase_of(pos["fen_before"], pos.get("move_number", 1))
@@ -1449,6 +1531,10 @@ def _run_analysis_worker(positions: list) -> None:
                 _analysis["moves"][idx]["best_move_san"]  = best_san
                 _analysis["moves"][idx]["best_move_eval"] = best_score
                 _analysis["moves"][idx]["engine_line"]    = pv_line
+                _analysis["moves"][idx]["second_move_uci"]  = second_ucis[idx]
+                _analysis["moves"][idx]["second_move_san"]  = second_sans[idx]
+                _analysis["moves"][idx]["second_move_eval"] = second_scores[idx]
+                _analysis["moves"][idx]["second_line"]      = second_pv_lines[idx]
                 _analysis["moves"][idx]["cp_loss"]        = cp_loss
                 _analysis["moves"][idx]["phase"]          = phase
                 key = clf.lower()
@@ -1487,6 +1573,7 @@ def _run_analysis_worker(positions: list) -> None:
         with _analysis_lock:
             _analysis["status"] = "complete"
             _analysis["critical_moment"] = critical_idx
+            _analysis["turning_points"] = _select_turning_points(turning_drops)
 
         try: _sse_queue.put_nowait("__done__")
         except queue.Full: pass
@@ -1555,6 +1642,7 @@ def analysis_report_route():
             "black_stats":     _analysis["black_stats"],
             "opening_name":    _analysis["opening_name"],
             "critical_moment": _analysis["critical_moment"],
+            "turning_points":  _analysis.get("turning_points", []),
             "moves":           moves_out,
         })
 

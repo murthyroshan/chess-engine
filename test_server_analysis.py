@@ -58,6 +58,36 @@ check("moderate = Inaccuracy", s._classify(False, 8.0, 55, 47, 0, False, False) 
 check("winning-then-slipped = Miss", s._classify(False, 15.0, 80, 50, 0, False, False) == "Miss")
 check("equal-then-worse = Mistake", s._classify(False, 15.0, 50, 35, 0, False, False) == "Mistake")
 check("collapse = Blunder", s._classify(False, 40.0, 50, 10, 0, False, False) == "Blunder")
+# only-move: best move where every alternative collapses (>=30 gap) -> Great
+check("best + only-move = Great", s._classify(True, 0, 70, 70, 35.0, False, False) == "Great")
+check("best + modest gap = Best", s._classify(True, 0, 70, 70, 20.0, False, False) == "Best")
+check("best + only-move + sac = Brilliant",
+      s._classify(True, 0, 70, 70, 35.0, True, False) == "Brilliant")
+
+# ---- turning points ----
+print("-- _select_turning_points --")
+check("empty -> []", s._select_turning_points([]) == [])
+check("below threshold dropped", s._select_turning_points([(0, 5.0), (1, 8.0)]) == [])
+check("picks significant in play order",
+      s._select_turning_points([(0, 40.0), (3, 20.0), (5, 2.0)]) == [0, 3])
+check("limit caps count",
+      s._select_turning_points([(0, 20.0), (1, 30.0), (2, 40.0), (3, 50.0)], limit=2) == [2, 3])
+check("custom min_drop",
+      s._select_turning_points([(0, 12.0), (1, 25.0)], min_drop=20.0) == [1])
+
+# ---- sacrifice detection (uses the real board + SEE) ----
+print("-- _detect_sacrifice --")
+# Qxd5: queen grabs a pawn defended by the e6 pawn -> SEE loses material -> sac.
+SAC_CAP = "4k3/8/4p3/3p4/8/8/8/3QK3 w - - 0 1"
+check("losing capture = sacrifice", s._detect_sacrifice(SAC_CAP, "d1d5", 60.0) is True)
+# Same idea but pawn is undefended -> a free grab, not a sacrifice.
+FREE_CAP = "4k3/8/8/3p4/8/8/8/3QK3 w - - 0 1"
+check("winning capture = not sacrifice", s._detect_sacrifice(FREE_CAP, "d1d5", 60.0) is False)
+# Nd4: a knight planted on a square attacked by enemy pawns, undefended -> sac.
+SAC_QUIET = "4k3/8/8/2p1p3/8/5N2/8/4K3 w - - 0 1"
+check("quiet piece offer = sacrifice", s._detect_sacrifice(SAC_QUIET, "f3d4", 60.0) is True)
+check("sac but losing afterwards = not brilliant",
+      s._detect_sacrifice(SAC_QUIET, "f3d4", 40.0) is False)
 
 # ---- estimated rating ----
 print("-- _est_rating --")

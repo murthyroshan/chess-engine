@@ -130,6 +130,18 @@ button:focus-visible,.tc-pill:focus-visible,.tab-btn:focus-visible,.ctrl-card:fo
 .rev-coach{display:flex;align-items:center;gap:11px;background:var(--bg-base);border:1px solid var(--border);border-radius:12px;padding:12px 13px;margin-bottom:14px}
 .rev-coach-av{width:36px;height:36px;border-radius:50%;background:var(--accent-green);display:flex;align-items:center;justify-content:center;font-size:17px;color:#fff;flex-shrink:0}
 .rev-coach-msg{font-size:13px;color:var(--text-secondary);line-height:1.45}
+#mv-detail{display:none;margin-bottom:10px}
+#mv-detail.show{display:block}
+.mvd-card{background:var(--bg-base);border:1px solid var(--border);border-radius:10px;padding:10px 11px}
+.mvd-head{display:flex;align-items:center;gap:8px;margin-bottom:7px}
+.mvd-clf{font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px}
+.mvd-played{font-size:13px;font-weight:600;color:var(--text-primary)}
+.mvd-line{font-size:12px;color:var(--text-secondary);line-height:1.5;display:flex;gap:6px}
+.mvd-line .mvd-lbl{flex-shrink:0;font-weight:600;width:64px}
+.mvd-line .mvd-best-lbl{color:var(--accent-green)}
+.mvd-line .mvd-alt-lbl{color:var(--text-muted)}
+.mvd-ev{color:var(--text-muted);font-variant-numeric:tabular-nums}
+.mvd-pv{color:var(--text-primary)}
 .rev-players{display:flex;gap:10px;margin-bottom:14px}
 .rev-player{flex:1;background:var(--bg-base);border:1px solid var(--border);border-radius:14px;padding:14px 8px 12px;display:flex;flex-direction:column;align-items:center;gap:7px;transition:border-color .15s,transform .15s}
 .rev-player.you{border-color:rgba(129,182,76,.4)}
@@ -390,6 +402,7 @@ button:focus-visible,.tc-pill:focus-visible,.tab-btn:focus-visible,.ctrl-card:fo
         <div id="review-back-row">
           <button onclick="exitReviewMode()" style="width:100%;padding:7px;border-radius:6px;background:var(--bg-elevated);border:1px solid var(--border-light);color:var(--text-secondary);font-size:12px;font-weight:500;">&#8592; Back to live position</button>
         </div>
+        <div id="mv-detail"></div>
         <div id="moves-scroll">
           <div id="moves-body"><p style="color:var(--text-muted);font-size:13px;padding:8px 4px">No moves yet.</p></div>
         </div>
@@ -1490,6 +1503,7 @@ async function navigateTo(idx){
   drawBoard(); hlMvRow(idx); scrollToMv(idx);
   if(curTab!=='moves') switchTabQ('moves');
   document.getElementById('review-back-row').style.display='block';
+  renderMoveDetail(an);
   if(an&&an.eval_after!==undefined) updateEvalBar(an.eval_after);
   if(analRpt) renderGraph(analRpt);
 }
@@ -1502,7 +1516,45 @@ function navLast() { if(analRpt&&analRpt.moves) navigateTo(analRpt.moves.length-
 function exitReviewMode(){
   revMode=false; revIdx=-1; revBoard=null; revArrows=null;
   document.getElementById('review-back-row').style.display='none';
+  var md=document.getElementById('mv-detail'); if(md) md.classList.remove('show');
   drawBoard();
+}
+
+/* ===== MOVE DETAIL (played move + engine's best & 2nd-best lines) ===== */
+function fmtEvalCp(cp){
+  if(cp==null) return '';
+  if(Math.abs(cp)>=100000) return (cp>0?'+M':'-M');   // forced mate
+  var v=cp/100;
+  return (v>=0?'+':'')+v.toFixed(1);
+}
+function renderMoveDetail(an){
+  var el=document.getElementById('mv-detail'); if(!el) return;
+  if(!an){ el.classList.remove('show'); el.innerHTML=''; return; }
+  var clf=an.classification||'';
+  var c=CCLR[clf]||{bg:'#444',tx:'#fff'};
+  var played=an.move_san||an.move_uci||'';
+  var h='<div class="mvd-card">';
+  h+='<div class="mvd-head">';
+  if(clf) h+='<span class="mvd-clf" style="background:'+c.bg+';color:'+c.tx+'">'+clf+'</span>';
+  if(played) h+='<span class="mvd-played">'+played+'</span>';
+  h+='</div>';
+  // Engine's best line (multi-PV #1)
+  if(an.best_move_san){
+    var bpv=an.engine_line||an.best_move_san;
+    h+='<div class="mvd-line"><span class="mvd-lbl mvd-best-lbl">Best</span>'
+      +'<span><span class="mvd-ev">'+fmtEvalCp(an.best_move_eval)+'</span> '
+      +'<span class="mvd-pv">'+bpv+'</span></span></div>';
+  }
+  // Engine's 2nd-best line (multi-PV #2) — only when meaningfully present
+  if(an.second_move_san){
+    var spv=an.second_line||an.second_move_san;
+    h+='<div class="mvd-line"><span class="mvd-lbl mvd-alt-lbl">Also good</span>'
+      +'<span><span class="mvd-ev">'+fmtEvalCp(an.second_move_eval)+'</span> '
+      +'<span class="mvd-pv">'+spv+'</span></span></div>';
+  }
+  h+='</div>';
+  el.innerHTML=h;
+  el.classList.add('show');
 }
 
 /* ===== KEYBOARD NAVIGATION ===== */
@@ -1522,6 +1574,9 @@ function renderGraph(r){
   var data=[{cp:0,clf:null}];
   mvs.forEach(function(m){ data.push({cp:m.eval_after||0,clf:m.classification}); });
   gPoints=data;
+  // Turning points: move indices -> graph data indices (data[0] is the start).
+  var tps={};
+  if(r.turning_points) r.turning_points.forEach(function(ti){ tps[ti+1]=true; });
   var W=340,H=160,PL=28,PR=8,PT=10,PB=22;
   var PW=W-PL-PR,PH=H-PT-PB,CY=PT+PH/2,MX=800,N=data.length;
   function cy(cp){ return CY-(Math.max(-MX,Math.min(MX,cp))/MX)*(PH/2); }
@@ -1547,12 +1602,22 @@ function renderGraph(r){
   var lp=data.map(function(d,i){ return cx2(i).toFixed(1)+','+cy(d.cp).toFixed(1); }).join(' ');
   h+='<polyline points="'+lp+'" fill="none" stroke="#e8a23a" stroke-width="2"/>';
   for(var i=0;i<N;i+=5) h+='<text x="'+cx2(i).toFixed(1)+'" y="'+(H-4)+'" text-anchor="middle" fill="#555" font-size="9" font-family="Inter,sans-serif">'+(Math.floor(i/2)+1)+'</text>';
+  // Turning-point guide lines (drawn behind the markers).
+  Object.keys(tps).forEach(function(k){
+    var x=cx2(parseInt(k)).toFixed(1);
+    h+='<line x1="'+x+'" y1="'+PT+'" x2="'+x+'" y2="'+(PT+PH)+'" stroke="#e8a23a" stroke-width="1" stroke-dasharray="2,3" opacity="0.55"/>';
+  });
   data.forEach(function(d,i){
     var x=cx2(i).toFixed(1),y=cy(d.cp).toFixed(1);
-    var isBl=d.clf==='Blunder',isSel=(i-1)===revIdx;
+    var isBl=d.clf==='Blunder',isSel=(i-1)===revIdx,isTp=tps[i];
     var r2=isSel?5:isBl?6:3;
     var fill=isBl?'#e74c3c':'#fff',stk=isBl?'#c0392b':'#e8a23a';
     h+='<circle cx="'+x+'" cy="'+y+'" r="'+r2+'" fill="'+fill+'" stroke="'+stk+'" stroke-width="1.5" class="gpt" data-i="'+(i-1)+'"/>';
+    if(isTp){
+      // Diamond above the point marks a turning point of the game.
+      var ty=(cy(d.cp)-10).toFixed(1);
+      h+='<path d="M '+x+' '+(parseFloat(ty)-4)+' L '+(parseFloat(x)+4)+' '+ty+' L '+x+' '+(parseFloat(ty)+4)+' L '+(parseFloat(x)-4)+' '+ty+' Z" fill="#e8a23a" class="gpt" data-i="'+(i-1)+'"/>';
+    }
   });
   svg.setAttribute('viewBox','0 0 '+W+' '+H);
   svg.setAttribute('width','100%'); svg.setAttribute('height',H);
