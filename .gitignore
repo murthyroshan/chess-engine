@@ -4,6 +4,7 @@
 
 # Build document / private notes
 prompt.md
+ROADMAP_SESSIONS.md
 
 # ── Python ────────────────────────────────────
 __pycache__/
