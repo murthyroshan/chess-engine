@@ -40,6 +40,7 @@ from yourfish import (
     NNUE_INPUT_SIZE, NNUE_HIDDEN1_SIZE, NNUE_HIDDEN2_SIZE, NNUE_OUTPUT_SIZE,
     NNUE_SCALE, _clipped_relu,
     load_nnue, INF,
+    _configure_utf8_stdout,
 )
 
 # ============================================================
@@ -261,6 +262,7 @@ def _build_parser():
 
 
 def main():
+    _configure_utf8_stdout()  # avoid cp1252 UnicodeEncodeError on Windows pipes
     parser = _build_parser(); args = parser.parse_args()
     if not args.generate and not args.train:
         parser.print_help(); sys.exit(0)

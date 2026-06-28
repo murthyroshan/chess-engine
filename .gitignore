@@ -39,6 +39,7 @@ lichess_token.txt
 
 # Self-play training data (can be regenerated; potentially large)
 training_data.csv
+training_data*.csv
 lichess_results.csv
 
 # CNN vision training dataset images
