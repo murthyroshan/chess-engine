@@ -1,0 +1,253 @@
+"""YourFish Lichess bot integration (Phase 11, Track B / B5).
+
+GOAL
+----
+Let YourFish play on Lichess as a BOT account through the public Board/Bot API:
+stream incoming challenges, accept the ones we want, then for each accepted game
+stream its state, compute a move with the same engine the app uses, and POST it
+back — repeating until the game ends.
+
+This module is the **integration scaffolding**. The decision logic and the
+engine bridge are factored into small pure functions that are unit-tested
+offline; only the actual HTTP streaming (`LichessBot.run`) needs a token and the
+network, and it loads `requests` lazily so the module stays import-safe
+(SKILL.md rule 3 — no network/threads/IO at import time).
+
+The Lichess Bot API shape this mirrors (https://lichess.org/api#tag/Bot):
+  - GET  /api/stream/event            -> challenge / gameStart events (NDJSON)
+  - POST /api/challenge/{id}/accept   -> accept a challenge
+  - GET  /api/bot/game/stream/{id}    -> per-game state stream (NDJSON)
+  - POST /api/bot/game/{id}/move/{uci}-> play a move
+
+PARALLEL-SAFE except live strength testing: building and unit-testing this is
+non-CPU; only playing real rated games (and tuning strength) should be done on a
+quiet machine, per the roadmap.
+"""
+
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+STARTPOS_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+LICHESS_API = "https://lichess.org"
+
+
+@dataclass
+class BotConfig:
+    """Which challenges to accept and how the engine should think."""
+    allowed_variants: tuple = ("standard",)
+    accept_rated: bool = False
+    accept_casual: bool = True
+    min_initial_secs: int = 30          # reject ultra-bullet we can't handle
+    max_initial_secs: int = 3600        # reject absurdly long correspondence
+    max_depth: int = 64                 # depth cap; time is the real limiter
+    move_overhead_ms: int = 200         # network/latency safety buffer
+    min_movetime_ms: int = 50
+    max_movetime_ms: int = 10000
+
+
+def should_accept_challenge(challenge: dict, cfg: Optional[BotConfig] = None) -> bool:
+    """Pure decision: do we accept this incoming challenge?
+
+    `challenge` is the Lichess `challenge` event payload. We accept only known
+    variants, honour the rated/casual switches, and require a clock inside our
+    configured initial-time band. Unknown / malformed payloads are rejected.
+    """
+    cfg = cfg or BotConfig()
+    try:
+        variant = (challenge.get("variant") or {}).get("key", "standard")
+        if variant not in cfg.allowed_variants:
+            return False
+        rated = bool(challenge.get("rated", False))
+        if rated and not cfg.accept_rated:
+            return False
+        if not rated and not cfg.accept_casual:
+            return False
+        tc = challenge.get("timeControl") or {}
+        # Only real-time clocks are supported (not correspondence / unlimited).
+        if tc.get("type") != "clock":
+            return False
+        initial = tc.get("limit")
+        if initial is None:
+            return False
+        return cfg.min_initial_secs <= int(initial) <= cfg.max_initial_secs
+    except Exception:
+        return False
+
+
+def clock_to_movetime(wtime_ms: int, btime_ms: int, winc_ms: int, binc_ms: int,
+                      side: str, cfg: Optional[BotConfig] = None) -> int:
+    """Pure time allocation: how long to think on this move, in milliseconds.
+
+    Simple, safe budgeting: spend ~1/30th of our remaining clock plus most of
+    the increment, then subtract a latency buffer and clamp. This keeps us from
+    flagging in time scrambles while still using our increment.
+    """
+    cfg = cfg or BotConfig()
+    if side not in ("w", "b"):
+        raise ValueError("side must be 'w' or 'b'")
+    remaining = max(0, wtime_ms if side == "w" else btime_ms)
+    inc = max(0, winc_ms if side == "w" else binc_ms)
+    budget = remaining / 30.0 + 0.7 * inc
+    budget -= cfg.move_overhead_ms
+    # Never commit more than a fraction of what we have left.
+    budget = min(budget, remaining * 0.5)
+    budget = max(cfg.min_movetime_ms, min(cfg.max_movetime_ms, budget))
+    return int(budget)
+
+
+def moves_to_board(moves_str: str, start_fen: str = STARTPOS_FEN):
+    """Apply a space-separated UCI move list to a board and return it.
+
+    Mirrors how Lichess reports game state (`gameState.moves`). Reuses the
+    engine's own move parsing/make so legality and side-to-move stay correct.
+    """
+    from yourfish import Board, make_move_v2, parse_human_move
+    board = Board()
+    board.parse_fen(start_fen)
+    for tok in moves_str.split():
+        mv = parse_human_move(tok, board)
+        if mv is None:
+            raise ValueError(f"illegal/unparseable move {tok!r} in stream")
+        make_move_v2(board, mv)
+    return board
+
+
+def pick_move_uci(board, movetime_ms: int, cfg: Optional[BotConfig] = None,
+                  state=None) -> Optional[str]:
+    """Run the engine on `board` for ~movetime_ms and return the best move UCI.
+
+    Returns None only if the position has no legal move (game already over).
+    """
+    import threading
+    from yourfish import SearchState, TimeManager, search
+    cfg = cfg or BotConfig()
+    st = state or SearchState()
+    stop_ev = threading.Event()
+    tm = TimeManager(max(0.001, movetime_ms / 1000.0), stop_ev)
+    move = search(board, cfg.max_depth, tm, state=st)
+    return str(move) if move else None
+
+
+def my_side(white_id: Optional[str], my_id: Optional[str]) -> str:
+    """Which colour are we? Compares the game's white player id to our bot id."""
+    if white_id is not None and my_id is not None and white_id == my_id:
+        return "w"
+    return "b"
+
+
+class LichessBot:
+    """Thin streaming client around the pure helpers above.
+
+    Only this class needs the network. It is intentionally not started at import
+    time; call `run()` from a `__main__` guard with a real token.
+    """
+
+    def __init__(self, token: str, cfg: Optional[BotConfig] = None):
+        if not token:
+            raise ValueError("a Lichess BOT API token is required")
+        self.token = token
+        self.cfg = cfg or BotConfig()
+        self._session = None          # lazily created in run()
+        self.bot_id: Optional[str] = None
+
+    # -- HTTP plumbing (lazy import so the module stays import-safe) ----------
+    def _http(self):
+        if self._session is None:
+            try:
+                import requests
+            except ImportError as e:
+                raise NotImplementedError(
+                    "LichessBot.run needs the optional 'requests' package "
+                    "(pip install requests)."
+                ) from e
+            s = requests.Session()
+            s.headers.update({"Authorization": f"Bearer {self.token}"})
+            self._session = s
+        return self._session
+
+    def accept_challenge(self, challenge_id: str) -> None:
+        self._http().post(f"{LICHESS_API}/api/challenge/{challenge_id}/accept")
+
+    def decline_challenge(self, challenge_id: str) -> None:
+        self._http().post(f"{LICHESS_API}/api/challenge/{challenge_id}/decline")
+
+    def send_move(self, game_id: str, uci: str) -> None:
+        self._http().post(f"{LICHESS_API}/api/bot/game/{game_id}/move/{uci}")
+
+    def play_game(self, game_id: str) -> None:
+        """Stream one game and answer with engine moves until it ends.
+
+        Each gameState carries the full UCI move list and both clocks, so we
+        rebuild the board from scratch every state (cheap, and immune to missed
+        events) and only move when it is our turn.
+        """
+        import json
+        from yourfish import SearchState, legal_moves
+        sess = self._http()
+        state = SearchState()
+        url = f"{LICHESS_API}/api/bot/game/stream/{game_id}"
+        with sess.get(url, stream=True) as resp:
+            white_id = None
+            for raw in resp.iter_lines():
+                if not raw:
+                    continue
+                event = json.loads(raw)
+                if event.get("type") == "gameFull":
+                    white_id = ((event.get("white") or {}).get("id"))
+                    gs = event.get("state", {})
+                elif event.get("type") == "gameState":
+                    gs = event
+                else:
+                    continue
+                if gs.get("status", "started") not in ("started", "created"):
+                    break
+                board = moves_to_board(gs.get("moves", ""))
+                side = "w" if board.side == 1 else "b"
+                if my_side(white_id, self.bot_id) != side:
+                    continue                              # not our turn
+                if not legal_moves(board):
+                    break
+                mt = clock_to_movetime(gs.get("wtime", 0), gs.get("btime", 0),
+                                       gs.get("winc", 0), gs.get("binc", 0),
+                                       side, self.cfg)
+                uci = pick_move_uci(board, mt, self.cfg, state=state)
+                if uci:
+                    self.send_move(game_id, uci)
+
+    def run(self) -> None:
+        """Main event loop: accept wanted challenges, play started games."""
+        import json
+        sess = self._http()
+        self.bot_id = (sess.get(f"{LICHESS_API}/api/account").json() or {}).get("id")
+        with sess.get(f"{LICHESS_API}/api/stream/event", stream=True) as resp:
+            for raw in resp.iter_lines():
+                if not raw:
+                    continue
+                event = json.loads(raw)
+                etype = event.get("type")
+                if etype == "challenge":
+                    ch = event["challenge"]
+                    if should_accept_challenge(ch, self.cfg):
+                        self.accept_challenge(ch["id"])
+                    else:
+                        self.decline_challenge(ch["id"])
+                elif etype == "gameStart":
+                    self.play_game(event["game"]["id"])
+
+
+def main() -> None:
+    import argparse
+    import os
+    parser = argparse.ArgumentParser(description="Run YourFish as a Lichess bot.")
+    parser.add_argument("--token", default=os.environ.get("LICHESS_TOKEN"),
+                        help="Lichess BOT API token (or set LICHESS_TOKEN).")
+    parser.add_argument("--rated", action="store_true", help="Accept rated games.")
+    args = parser.parse_args()
+    if not args.token:
+        parser.error("a token is required (--token or LICHESS_TOKEN)")
+    cfg = BotConfig(accept_rated=args.rated)
+    LichessBot(args.token, cfg).run()
+
+
+if __name__ == "__main__":
+    main()
