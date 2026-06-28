@@ -1102,6 +1102,15 @@ class TimeManager:
 
 def uci_loop():
     _configure_utf8_stdout()
+    # Honor --nnue in UCI mode too (dispatch routes "uci" straight here, bypassing
+    # main()'s flag parsing — without this the network would be silently ignored).
+    _args=sys.argv[1:]; _i=0
+    while _i<len(_args):
+        if _args[_i]=="--nnue" and _i+1<len(_args):
+            try: load_nnue(_args[_i+1])
+            except Exception as _e: print(f"info string NNUE load failed: {_e}",flush=True)
+            _i+=2
+        else: _i+=1
     board=Board()
     board.parse_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
     state=SearchState(); search_thread=None; stop_event=threading.Event()

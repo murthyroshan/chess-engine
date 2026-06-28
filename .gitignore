@@ -29,6 +29,7 @@ ENV/
 # ── YourFish auto-generated files ─────────────
 # Neural network weights (can be large / regenerated)
 weights.npy
+weights*.npy
 piece_classifier.npy
 
 # Lens screen-capture config (machine-specific)
