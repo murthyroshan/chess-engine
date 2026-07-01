@@ -478,6 +478,78 @@ def get_game_phase(board):
         elif p==wQ: phase+=4
     return min(phase,24)
 
+# Drive the losing king toward the edges/corners (mate-net for K+major vs K).
+# Indexed by (rank-1)*8 + file, so 0=a1 .. 63=h8; symmetric, peaks in the corners.
+_PUSH_TO_EDGE=[
+ 100, 90, 80, 70, 70, 80, 90,100,
+  90, 70, 60, 50, 50, 60, 70, 90,
+  80, 60, 40, 30, 30, 40, 60, 80,
+  70, 50, 30, 20, 20, 30, 50, 70,
+  70, 50, 30, 20, 20, 30, 50, 70,
+  80, 60, 40, 30, 30, 40, 60, 80,
+  90, 70, 60, 50, 50, 60, 70, 90,
+ 100, 90, 80, 70, 70, 80, 90,100,
+]
+# Reward bringing the strong king close to the weak king (index = Chebyshev distance).
+_PUSH_CLOSE=[0,90,70,50,35,20,10,0]
+
+def evaluate_endgame(board):
+    """Endgame-specific knowledge applied only in low-material positions.
+
+    Returns one of:
+      None                         -> dead draw, evaluate() should return 0
+      (eg_adjust, scale_num, scale_den) -> add eg_adjust to the (endgame) score
+                                            and scale the running score by num/den.
+    Handles: insufficient-material draws, lone-king mate-driving (KQK/KRK/...),
+    and opposite-coloured-bishop draw scaling.
+    """
+    mb=board.mailbox
+    wk=bk=0
+    wn=wb=wr=wq=wp=0; bn=bb=br=bq=bp=0
+    wbsq=bbsq=-1
+    for s in range(20,100):
+        p=mb[s]
+        if p==EMPTY or p==OFF_BOARD: continue
+        if   p==wK: wk=s
+        elif p==bK: bk=s
+        elif p==wP: wp+=1
+        elif p==wN: wn+=1
+        elif p==wB: wb+=1; wbsq=s
+        elif p==wR: wr+=1
+        elif p==wQ: wq+=1
+        elif p==bP: bp+=1
+        elif p==bN: bn+=1
+        elif p==bB: bb+=1; bbsq=s
+        elif p==bR: br+=1
+        elif p==bQ: bq+=1
+    w_minor=wn+wb; b_minor=bn+bb
+    w_major=wr+wq; b_major=br+bq
+    # ---- Insufficient material: dead draws ----
+    if wp==0 and bp==0 and w_major==0 and b_major==0:
+        # K vs K, KN/KB vs K, KN vs KN, KB vs KB, KNN vs K -> cannot force mate
+        if w_minor<=1 and b_minor<=1: return None
+        if (wn==2 and w_minor==2 and b_minor==0) or (bn==2 and b_minor==2 and w_minor==0):
+            return None
+    # ---- Lone-king mate-driving (only the bare-king side has no pawns/pieces) ----
+    def _mopup(strong_k,weak_k):
+        wf=file_of(weak_k); wr_=rank_of(weak_k)-1
+        sf=file_of(strong_k); sr=rank_of(strong_k)-1
+        kd=max(abs(sf-wf),abs(sr-wr_))
+        return _PUSH_TO_EDGE[wr_*8+wf]+_PUSH_CLOSE[kd]
+    strong_white=(w_major>=1 or w_minor>=2)
+    strong_black=(b_major>=1 or b_minor>=2)
+    if bp==0 and b_minor==0 and b_major==0 and strong_white:
+        return (_mopup(wk,bk),1,1)      # White mates a bare Black king
+    if wp==0 and w_minor==0 and w_major==0 and strong_black:
+        return (-_mopup(bk,wk),1,1)     # Black mates a bare White king
+    # ---- Opposite-coloured bishops: strong drawing tendency, halve the score ----
+    if (wb==1 and bb==1 and wn==0 and bn==0 and w_major==0 and b_major==0
+            and wbsq>=0 and bbsq>=0):
+        light_w=(file_of(wbsq)+rank_of(wbsq))&1
+        light_b=(file_of(bbsq)+rank_of(bbsq))&1
+        if light_w!=light_b: return (0,1,2)
+    return (0,1,1)
+
 def evaluate(board: Board, quiescence: bool=False) -> int:
     if _nnue_weights is not None:
         # Build the accumulator from the board on demand. This is stateless and
@@ -511,6 +583,11 @@ def evaluate(board: Board, quiescence: bool=False) -> int:
     mg=(mg_mat+mg_pst+ks+pawn_score+rooks+bishops+mobility+tempo)
     eg=(eg_mat+eg_pst+pawn_score+rooks+bishops+mobility+tempo)
     score=(mg*phase+eg*(24-phase))//24
+    if phase<=6:
+        res=evaluate_endgame(board)
+        if res is None: return 0  # dead draw (insufficient material)
+        eg_adj,sn,sd=res
+        score=(score*sn)//sd + eg_adj*(24-phase)//24
     if board.side==-1: score-=50
     return score
 
