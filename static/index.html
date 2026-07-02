@@ -106,6 +106,35 @@ select{font-family:inherit}
 #btn-offer:hover{color:var(--text-primary);border-color:#444;background:rgba(255,255,255,.03)}
 #btn-claim{background:var(--accent-green);border:1px solid var(--accent-green);color:#fff;display:none;animation:blink 1.5s infinite}
 #btn-claim.show{display:block}
+.import-cta{width:100%;padding:11px;margin-bottom:14px;border-radius:var(--radius-sm);background:var(--bg-elevated);border:1px solid var(--border-light);color:var(--text-primary);font-size:13px;font-weight:600;transition:background .15s,border-color .15s}
+.import-cta:hover{background:var(--bg-hover);border-color:#444}
+/* Import modal */
+.imp-box{background:var(--bg-surface);border-radius:16px;padding:26px;max-width:440px;width:92%;border:1px solid var(--border);box-shadow:0 24px 60px rgba(0,0,0,.7);text-align:left}
+.imp-seg{display:flex;gap:6px;margin-bottom:14px}
+.imp-seg button{flex:1;padding:8px;border-radius:var(--radius-sm);background:var(--bg-elevated);border:1px solid var(--border);color:var(--text-secondary);font-size:12px;font-weight:600}
+.imp-seg button.on{background:var(--accent-green);border-color:var(--accent-green);color:#fff}
+#imp-textarea{width:100%;height:150px;resize:vertical;background:var(--bg-elevated);border:1px solid var(--border-light);border-radius:var(--radius-sm);color:var(--text-primary);font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;padding:10px;box-sizing:border-box}
+.imp-file-row{margin:12px 0;font-size:12px;color:var(--text-secondary)}
+.imp-file-row input{color:var(--text-secondary);font-size:12px}
+#imp-msg{min-height:16px;font-size:12px;margin:8px 0;color:var(--accent-red,#e05a5a)}
+#imp-msg.ok{color:var(--accent-green)}
+.imp-btns{display:flex;gap:8px;margin-top:6px}
+.imp-btns .m-btn{margin-bottom:0}
+/* Analysis board tab */
+#ab-head{font-size:16px;font-weight:700;margin-bottom:4px;display:flex;align-items:center;gap:8px}
+#ab-sub{font-size:12px;color:var(--text-secondary);margin-bottom:14px;line-height:1.4}
+.ab-lbl{display:block;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;color:var(--text-muted);margin-bottom:6px}
+#ab-fen{width:100%;height:60px;resize:vertical;background:var(--bg-elevated);border:1px solid var(--border-light);border-radius:var(--radius-sm);color:var(--text-primary);font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;padding:9px;box-sizing:border-box;margin-bottom:10px}
+.ab-row{display:flex;gap:8px;margin-bottom:8px}
+.ab-row .m-btn{margin-bottom:0;height:44px;font-size:13px}
+.ab-turn{font-size:13px;font-weight:600;text-align:center;margin:12px 0 8px;color:var(--text-secondary)}
+.ab-evalbox{background:var(--bg-elevated);border:1px solid var(--border);border-radius:var(--radius-sm);padding:14px;text-align:center;margin-bottom:10px}
+.ab-eval-num{font-size:30px;font-weight:800;line-height:1}
+.ab-eval-lbl{font-size:12px;color:var(--text-muted);margin-top:4px}
+.ab-best{font-size:13px;text-align:center;color:var(--text-primary);min-height:18px;margin-bottom:10px;font-family:ui-monospace,Menlo,Consolas,monospace}
+.ab-check{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-secondary);margin:8px 0}
+.ab-check input{width:15px;height:15px}
+.ab-status{font-size:12px;color:var(--text-muted);text-align:center;min-height:16px;margin-top:8px}
 #fen-box{border-top:1px solid var(--border);padding-top:12px}
 #fen-hdr{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
 #fen-hlbl{font-size:12px;color:var(--text-secondary);font-weight:500}
@@ -312,6 +341,7 @@ button:focus-visible,.tc-pill:focus-visible,.tab-btn:focus-visible,.ctrl-card:fo
       <div id="tabs">
         <button class="tab-btn active" onclick="switchTab('game')" id="tb-game">Game</button>
         <button class="tab-btn" onclick="switchTab('review')" id="tb-review">Review</button>
+        <button class="tab-btn" onclick="switchTab('analysis')" id="tb-analysis">Analysis</button>
         <button class="tab-btn" onclick="switchTab('moves')" id="tb-moves">Moves</button>
         <button class="tab-btn" onclick="switchTab('settings')" id="tb-settings">Settings</button>
       </div>
@@ -343,6 +373,7 @@ button:focus-visible,.tc-pill:focus-visible,.tab-btn:focus-visible,.ctrl-card:fo
           <button class="draw-btn" id="btn-offer" onclick="offerDraw()">Offer draw &#189;</button>
           <button class="draw-btn" id="btn-claim" onclick="claimDraw()">Claim draw &#189;</button>
         </div>
+        <button id="btn-import" class="import-cta" onclick="openImport()">&#8681;&nbsp; Import &amp; analyze a game</button>
         <div id="fen-box">
           <div id="fen-hdr">
             <span id="fen-hlbl">Position FEN</span>
@@ -394,6 +425,41 @@ button:focus-visible,.tc-pill:focus-visible,.tab-btn:focus-visible,.ctrl-card:fo
             <button class="exp-btn" onclick="exportPGN()">Export PGN</button>
             <button class="exp-btn" onclick="copyFen()">Copy FEN</button>
           </div>
+        </div>
+      </div>
+
+      <!-- ANALYSIS BOARD TAB -->
+      <div class="tab-pane" id="pane-analysis">
+        <div id="ab-head"><span class="rev-star">&#9812;</span> Analysis Board</div>
+        <div id="ab-sub">Set up any position, then play the engine's best move and counter it.</div>
+
+        <label class="ab-lbl" for="ab-fen">Position (FEN)</label>
+        <textarea id="ab-fen" placeholder="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"></textarea>
+        <div class="ab-row">
+          <button class="m-btn prim" id="ab-load" onclick="loadAnalysisBoard()">Load position</button>
+          <button class="m-btn sec"  id="ab-start" onclick="loadAnalysisStart()">Start pos</button>
+        </div>
+        <div class="ab-row">
+          <button class="m-btn sec" onclick="loadAnalysisFromCurrent()">Use board on screen</button>
+        </div>
+
+        <div id="ab-panel" style="display:none;">
+          <div id="ab-turn" class="ab-turn"></div>
+          <div id="ab-evalbox" class="ab-evalbox">
+            <div class="ab-eval-num" id="ab-eval">0.0</div>
+            <div class="ab-eval-lbl">eval&nbsp;&middot;&nbsp;<span id="ab-win">50%</span> win</div>
+          </div>
+          <div id="ab-best" class="ab-best"></div>
+          <div class="ab-row">
+            <button class="m-btn prim" id="ab-engine" onclick="engineMove()">&#9654;&nbsp;Engine move</button>
+            <button class="m-btn sec" id="ab-hint" onclick="engineHint()">Hint only</button>
+          </div>
+          <label class="ab-check"><input type="checkbox" id="ab-auto"> Engine auto-replies to my moves</label>
+          <div class="ab-row" style="margin-top:4px;">
+            <button class="m-btn sec" onclick="undoAnalysisMove()">&#8617;&nbsp;Undo</button>
+            <button class="m-btn sec" onclick="exitAnalysisBoard()">Clear</button>
+          </div>
+          <div id="ab-status" class="ab-status"></div>
         </div>
       </div>
 
@@ -478,6 +544,27 @@ button:focus-visible,.tc-pill:focus-visible,.tab-btn:focus-visible,.ctrl-card:fo
   </div>
 </div>
 
+<!-- IMPORT MODAL -->
+<div class="modal-bg" id="import-modal">
+  <div class="imp-box">
+    <div class="m-title" style="font-size:20px;margin-bottom:14px;">Import a game</div>
+    <div class="imp-seg">
+      <button id="imp-tab-pgn" class="on" onclick="impMode('pgn')">PGN / game</button>
+      <button id="imp-tab-fen" onclick="impMode('fen')">FEN position</button>
+    </div>
+    <textarea id="imp-textarea" placeholder="Paste PGN move-text here&#10;e.g. 1. e4 e5 2. Nf3 Nc6 ..."></textarea>
+    <div class="imp-file-row" id="imp-file-wrap">
+      or upload a file:
+      <input type="file" id="imp-file" accept=".pgn,.pdf,.txt" onchange="impFilePicked()">
+    </div>
+    <div id="imp-msg"></div>
+    <div class="imp-btns">
+      <button class="m-btn prim" id="imp-go" onclick="doImport()">Import &amp; analyze</button>
+      <button class="m-btn sec"  onclick="closeImport()">Cancel</button>
+    </div>
+  </div>
+</div>
+
 <script>
 'use strict';
 
@@ -491,6 +578,13 @@ var PUNI = {
 // we colour them ourselves (white fill / dark fill + outline) for crisp pieces.
 var PSOLID = {'K':'\u265a','Q':'\u265b','R':'\u265c','B':'\u265d','N':'\u265e','P':'\u265f'};
 var PVAL = {'p':1,'n':3,'b':3,'r':5,'q':9,'P':1,'N':3,'B':3,'R':5,'Q':9};
+// Win% logistic constant — MUST match server._win_pct so the eval bar and the
+// analysis-board win% agree with the server's own figure.
+var WIN_K = 0.00368208;
+function cpToWinPct(cp){
+  var c=Math.max(-1000,Math.min(1000,cp||0));
+  return 100/(1+Math.exp(-WIN_K*c));
+}
 var CCLR = {
   'Brilliant':{bg:'#26c2a3',tx:'#fff'},'Great':{bg:'#749bbf',tx:'#fff'},
   'Best':{bg:'#81b64c',tx:'#fff'},'Excellent':{bg:'#81b64c',tx:'#fff'},
@@ -530,6 +624,12 @@ var latestVersion = -1;
 // FIX-2: single gate so the end-modal shows exactly once per game
 var endModalShown = false;
 var prevDraw      = false;
+
+/* Analysis board (Steps 2-4) — reuses the explore session for board + clicks */
+var analysisMode  = false;    // true while the Analysis Board tab drives the board
+var abFen         = null;     // current analysis-board FEN
+var abFenStack    = [];       // FEN history for Undo
+var abBusy        = false;    // a search is in flight
 
 /* Explore mode */
 var exploreMode      = false;
@@ -741,8 +841,7 @@ function drawArrow(from,to,color){
 /* ===== EVAL BAR ===== */
 function updateEvalBar(cp){
   if(!evalOn) return;
-  var c=Math.max(-1000,Math.min(1000,cp||0));
-  var wP=50+50*(2/(1+Math.exp(-0.004*c))-1),bP=100-wP;
+  var wP=cpToWinPct(cp),bP=100-wP;
   document.getElementById('eb-b').style.flex=bP.toString();
   document.getElementById('eb-w').style.flex=wP.toString();
   document.getElementById('eb-blbl').textContent=(bP*480/100)>=24?Math.round(bP)+'%':'';
@@ -844,7 +943,9 @@ function applyState(st){
   syncClks(st);
   updateCaptures(st);
   updateStatus(st);
-  updateEvalBar(st.current_eval||0);
+  // In Analysis Board mode the eval bar reflects the analysis position, not the
+  // live/imported game — don't let the state poll overwrite it.
+  if(!analysisMode) updateEvalBar(st.current_eval||0);
   // Animate the moving piece when a genuinely new move appears (live play only).
   var lmKey=st.last_move?(st.last_move.from+st.last_move.to):'';
   if(prevLMKey!==null&&lmKey&&lmKey!==prevLMKey&&!revMode&&!exploreMode){
@@ -879,17 +980,19 @@ function applyState(st){
 /* ===== TABS ===== */
 function switchTab(name){
   curTab=name;
-  ['game','review','moves','settings'].forEach(function(t){
+  ['game','review','analysis','moves','settings'].forEach(function(t){
     document.getElementById('pane-'+t).classList.toggle('active',t===name);
     document.getElementById('tb-'+t).classList.toggle('active',t===name);
   });
   // Leaving review when game is live resets rev state
   if(name==='game'&&revMode&&!gameOver){ exitReviewMode(); }
-  if(name==='game'&&exploreMode){ exitExplore(); }
+  if(name==='game'&&exploreMode&&!analysisMode){ exitExplore(); }
+  // Leaving the Analysis Board (to any tab) tears down its session.
+  if(name!=='analysis'&&analysisMode){ exitAnalysisBoard(); }
 }
 function switchTabQ(name){
   curTab=name;
-  ['game','review','moves','settings'].forEach(function(t){
+  ['game','review','analysis','moves','settings'].forEach(function(t){
     document.getElementById('pane-'+t).classList.toggle('active',t===name);
     document.getElementById('tb-'+t).classList.toggle('active',t===name);
   });
@@ -1094,6 +1197,86 @@ async function newGame(){
     applyState(st);
   }
   switchTab('game'); drawBoard();
+}
+
+/* ===== IMPORT / ANALYZE AN EXTERNAL GAME ===== */
+var impCurMode='pgn';
+function impMsg(t,ok){
+  var el=document.getElementById('imp-msg'); if(!el) return;
+  el.textContent=t||''; el.classList.toggle('ok',!!ok);
+}
+function impMode(m){
+  impCurMode=m;
+  document.getElementById('imp-tab-pgn').classList.toggle('on',m==='pgn');
+  document.getElementById('imp-tab-fen').classList.toggle('on',m==='fen');
+  document.getElementById('imp-file-wrap').style.display=m==='pgn'?'':'none';
+  var ta=document.getElementById('imp-textarea');
+  ta.placeholder=m==='pgn'
+    ?'Paste PGN move-text here\ne.g. 1. e4 e5 2. Nf3 Nc6 ...'
+    :'Paste a FEN here\ne.g. r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1';
+  document.getElementById('imp-go').textContent=m==='pgn'?'Import & analyze':'Load position';
+  impMsg('');
+}
+function openImport(){
+  document.getElementById('imp-textarea').value='';
+  var f=document.getElementById('imp-file'); if(f) f.value='';
+  impMode('pgn'); impMsg('');
+  document.getElementById('import-modal').classList.add('vis');
+}
+function closeImport(){ document.getElementById('import-modal').classList.remove('vis'); }
+function impFilePicked(){
+  var f=document.getElementById('imp-file');
+  if(f&&f.files&&f.files.length) impMsg('Selected: '+f.files[0].name,true);
+}
+function _afterImportState(st){
+  if(!st) return;
+  revMode=false; revBoard=null; revArrows=null; revIdx=-1;
+  exploreMode=false; exploreBoard=null; exploreLegalMoves=null;
+  selSq=null; dotSqs=[]; prevDraw=false;
+  gameOver=st.game_over; endModalShown=true;
+  document.getElementById('game-end-modal').classList.remove('vis');
+  if(st.state_version!==undefined) latestVersion=st.state_version;
+  applyState(st);
+}
+async function doImport(){
+  var go=document.getElementById('imp-go'); go.disabled=true;
+  try{
+    if(impCurMode==='fen') await _importFen();
+    else await _importPgn();
+  }catch(e){ impMsg('Import failed: '+e); }
+  finally{ go.disabled=false; }
+}
+async function _importFen(){
+  var fen=document.getElementById('imp-textarea').value.trim();
+  if(!fen){ impMsg('Paste a FEN first.'); return; }
+  var res=await api('/api/import/fen','POST',{fen:fen});
+  if(!res||res.error){ impMsg(res&&res.error?res.error:'Import failed.'); return; }
+  _afterImportState(res.state);
+  closeImport(); switchTab('game'); drawBoard();
+}
+async function _importPgn(){
+  var file=document.getElementById('imp-file');
+  var hasFile=file&&file.files&&file.files.length;
+  var res;
+  if(hasFile){
+    var f=file.files[0];
+    var fd=new FormData(); fd.append('file',f);
+    var url=/\.pdf$/i.test(f.name)?'/api/import/pdf':'/api/import/pgn';
+    impMsg('Uploading '+f.name+'…',true);
+    var r=await fetch(url,{method:'POST',body:fd});
+    res=await r.json();
+  }else{
+    var text=document.getElementById('imp-textarea').value.trim();
+    if(!text){ impMsg('Paste a PGN or choose a file.'); return; }
+    res=await api('/api/import/pgn','POST',{pgn:text});
+  }
+  if(!res||res.error){ impMsg(res&&res.error?res.error:'Import failed.'); return; }
+  // Loaded as a finished game — hand off to the existing review pipeline.
+  _afterImportState(res.state);
+  if(sseEv){ sseEv.close(); sseEv=null; }
+  analRpt=null; resetAnalUI();
+  closeImport();
+  switchTabQ('review'); startAnalysisSSE();
 }
 
 async function setEngineDepth(depth){
@@ -1707,6 +1890,16 @@ async function execExploreMove(from,to){
       var target=brdPiece(exploreBoard,to);
       playSound(target&&target!=='.'?'capture':'move');
       selSq=null; dotSqs=[]; drawBoard();
+      // Analysis Board: the user just played a counter — record it, refresh the
+      // eval readout, and (optionally) let the engine reply automatically.
+      if(analysisMode){
+        if(abFen){ abFenStack.push(abFen); }
+        abFen=res.fen||abFen;
+        updateAbEval(evalVal);
+        updateAbTurn();
+        document.getElementById('ab-best').textContent='';
+        if(document.getElementById('ab-auto').checked){ setTimeout(engineMove,150); }
+      }
     } else alert('Illegal move: '+(res&&res.error?res.error:'unknown'));
   }catch(e){ console.error('execExploreMove',e); }
 }
@@ -1718,7 +1911,121 @@ async function exitExplore(){
   var badge=document.getElementById('explore-badge');
   if(badge) badge.style.display='none';
   selSq=null; dotSqs=[];
+  _clearAnalysisState();
   if(revIdx>=0) navigateTo(revIdx); else drawBoard();
+}
+
+/* ===== ANALYSIS BOARD (Steps 2-4): setup a position, play the engine's best
+   move, counter it, watch the eval/win bar. Reuses the explore session. ===== */
+function _clearAnalysisState(){
+  analysisMode=false; abFen=null; abFenStack=[]; abBusy=false;
+  var p=document.getElementById('ab-panel'); if(p) p.style.display='none';
+}
+function abStatus(t){
+  var el=document.getElementById('ab-status'); if(el) el.textContent=t||'';
+}
+function updateAbEval(cp,winPct){
+  cp=cp||0;
+  var num=document.getElementById('ab-eval');
+  var s=(cp>0?'+':'')+(cp/100).toFixed(1);
+  if(cp>=100000) s='#'; else if(cp<=-100000) s='-#';
+  num.textContent=s;
+  num.style.color=Math.abs(cp)<30?'var(--text-primary)':(cp>0?'#8fce7e':'#e06b6b');
+  // Prefer the server's win% (same _win_pct curve); fall back to the shared constant.
+  var w=(winPct!=null)?winPct:cpToWinPct(cp);
+  document.getElementById('ab-win').textContent=Math.round(w)+'%';
+  updateEvalBar(cp);            // Step 4: the shared winning bar
+}
+function updateAbTurn(){
+  var side=(abFen&&abFen.split(' ')[1]==='b')?'Black':'White';
+  var el=document.getElementById('ab-turn');
+  if(el) el.textContent=side+' to move';
+}
+function _enterAnalysis(res,fen){
+  analysisMode=true; exploreMode=true;
+  exploreBoard=res.board; exploreLegalMoves=res.legal_moves;
+  abFen=fen; abFenStack=[];
+  document.getElementById('board-canvas').classList.add('explore-glow');
+  document.getElementById('explore-badge').style.display='none';   // use the panel instead
+  document.getElementById('ab-panel').style.display='';
+  selSq=null; dotSqs=[]; drawBoard();
+  updateAbTurn();
+  document.getElementById('ab-best').textContent='';
+  updateAbEval(0);
+  abStatus('Position loaded. Ask for the engine move, or play one yourself.');
+  // Show an immediate eval + best line for the position.
+  engineHint();
+}
+async function _setupFen(fen){
+  var res=await api('/api/setup','POST',{fen:fen});
+  if(!res||res.error){ abStatus('Could not load: '+(res&&res.error?res.error:'invalid FEN')); return false; }
+  _enterAnalysis(res, res.fen||fen);
+  return true;
+}
+async function loadAnalysisBoard(){
+  var fen=(document.getElementById('ab-fen').value||'').trim();
+  if(!fen){ abStatus('Paste a FEN first (or use "Start pos").'); return; }
+  await _setupFen(fen);
+}
+function loadAnalysisStart(){
+  var start='rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+  document.getElementById('ab-fen').value=start;
+  _setupFen(start);
+}
+function loadAnalysisFromCurrent(){
+  var fen=(gState&&gState.fen)||document.getElementById('fen-text').textContent;
+  if(!fen){ abStatus('No board on screen yet.'); return; }
+  document.getElementById('ab-fen').value=fen;
+  _setupFen(fen);
+}
+async function engineHint(){
+  if(!analysisMode||abBusy) return;
+  abBusy=true; abStatus('Engine thinking…');
+  try{
+    var res=await api('/api/analysis/best_move','POST',{});
+    if(res&&res.game_over){ abStatus('Game over — '+(res.reason||'no legal moves')+'.');
+      document.getElementById('ab-best').textContent=''; return; }
+    if(!res||res.error){ abStatus(res&&res.error?res.error:'Search failed.'); return; }
+    updateAbEval(res.eval, res.win_pct);
+    document.getElementById('ab-best').textContent='Best: '+res.best_san+'   ('+res.pv+')';
+    abStatus('Best move for '+((abFen&&abFen.split(' ')[1]==='b')?'Black':'White')+': '+res.best_san);
+  }finally{ abBusy=false; }
+}
+async function engineMove(){
+  if(!analysisMode||abBusy) return;
+  abBusy=true; abStatus('Engine thinking…');
+  try{
+    var res=await api('/api/analysis/best_move','POST',{play:true});
+    if(!res||res.error){ abStatus(res&&res.error?res.error:'Search failed.'); return; }
+    if(res.game_over&&res.played!==true){ abStatus('Game over — '+(res.reason||'no legal moves')+'.'); return; }
+    if(abFen){ abFenStack.push(abFen); }
+    abFen=res.fen;
+    exploreBoard=res.board; exploreLegalMoves=res.legal_moves||{};
+    updateAbEval(res.eval, res.win_pct);
+    document.getElementById('ab-best').textContent='Played: '+res.best_san+'   ('+res.pv+')';
+    updateAbTurn();
+    playSound('move');
+    selSq=null; dotSqs=[]; drawBoard();
+    if(res.game_over){ abStatus('Checkmate / stalemate — '+(res.reason||'game over')+'.'); }
+    else abStatus('Engine played '+res.best_san+'. Your move — or ask again.');
+  }finally{ abBusy=false; }
+}
+async function undoAnalysisMove(){
+  if(!analysisMode||abBusy) return;
+  if(!abFenStack.length){ abStatus('Nothing to undo.'); return; }
+  var prev=abFenStack.pop();
+  var res=await api('/api/setup','POST',{fen:prev});
+  if(!res||res.error){ abStatus('Undo failed.'); return; }
+  abFen=res.fen||prev;
+  exploreBoard=res.board; exploreLegalMoves=res.legal_moves;
+  selSq=null; dotSqs=[]; drawBoard();
+  updateAbTurn(); document.getElementById('ab-best').textContent='';
+  abStatus('Took back a move.');
+  engineHint();
+}
+function exitAnalysisBoard(){
+  exitExplore();          // clears explore + analysis state, un-glows the board
+  abStatus('');
 }
 
 /* ===== INIT ===== */

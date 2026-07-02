@@ -67,6 +67,12 @@ def _unbiased_evaluate(board, quiescence=False):
 _yf.evaluate = _unbiased_evaluate
 evaluate = _unbiased_evaluate
 
+# Import/analysis of external games (PGN paste, .pgn upload, text-based PDF, FEN).
+from pgn_import import (
+    parse_pgn, extract_pgn_text_from_pdf,
+    PGNError, START_FEN as _START_FEN,
+)
+
 
 def _display_eval(board) -> int:
     """Contempt-neutral, White-POV eval used for the eval bar / graph history.
@@ -145,6 +151,12 @@ _sse_queue: queue.Queue = queue.Queue(maxsize=200)
 # ---------------------------------------------------------------------------
 ANALYSIS_MAX_DEPTH = 14
 ANALYSIS_TIME_LIMIT = 4.0
+
+# Interactive analysis-board search (engine best-move on demand). Snappier than
+# the post-game review so the back-and-forth stays responsive; always run with a
+# throwaway SearchState so it never shares state with the live game/analysis.
+INTERACTIVE_MAX_DEPTH = 12
+INTERACTIVE_TIME_LIMIT = 1.5
 
 # ---------------------------------------------------------------------------
 # Live incremental analysis pre-compute.
@@ -668,6 +680,137 @@ def init_game(color="white", time_limit_ms=300000, increment_ms=3000, engine_dep
 
 
 # ===========================================================================
+# Import an external game (PGN / PDF) as a finished game for review
+# ===========================================================================
+
+_RESULT_LABEL = {"1-0": "White wins", "0-1": "Black wins",
+                 "1/2-1/2": "Draw", "*": "Unknown"}
+
+
+def load_imported_game(parsed: dict) -> dict:
+    """Install a parsed external game (from pgn_import) as the current, finished
+    game so the EXISTING review/explore/analysis UI works on it unchanged.
+
+    Replays the mainline from the (possibly custom) start FEN to reconstruct
+    every field the live pipeline produces — move_history, history_log,
+    eval_history, captured lists, position_counts and the position_history
+    entries the analysis worker consumes — then triggers the async review.
+
+    Returns the freshly-installed game dict. Raises PGNError if the game has no
+    moves (nothing to review) or an entry fails to replay.
+    """
+    global game, _current_game_id
+
+    positions = parsed.get("positions", [])
+    headers = parsed.get("headers", {})
+    result_raw = parsed.get("result", "*")
+    moves = [p for p in positions if p.get("ply", 0) != 0]
+    if not moves:
+        raise PGNError("No moves found to review.")
+
+    start_fen = headers.get("FEN", _START_FEN)
+    b = Board()
+    b.parse_fen(start_fen)                       # validated by pgn_import already
+    initial_eval = _display_eval(b)
+
+    new_game_id = uuid.uuid4().hex
+    _current_game_id = new_game_id
+    _reset_precomp(new_game_id)
+
+    move_history: list = []
+    history_log: list = []
+    position_history: list = []
+    captured_by_white: list = []
+    captured_by_black: list = []
+    eval_history = [{"move_number": 0,
+                     "side": "w" if b.side == 1 else "b",
+                     "cp": initial_eval, "move": None}]
+    position_counts = {compute_zobrist(b): 1}
+    last_eval = initial_eval
+
+    for p in moves:
+        uci = p["uci"]
+        san = p.get("san") or uci
+        side_moved = p["side_moved"]
+        side_label = "w" if side_moved == 1 else "b"
+        cap_int = p.get("captured") or 0
+        captured_char = PIECE_SYMBOLS.get(cap_int) if cap_int else None
+        if captured_char:
+            (captured_by_white if side_moved == 1 else captured_by_black).append(captured_char)
+
+        # pgn_import already resolved the move and produced fen_after, so we build
+        # from that directly instead of re-scanning legal moves per ply.
+        fen_after = p["fen_after"]
+        ba = Board(); ba.parse_fen(fen_after)
+        eval_after = _display_eval(ba)
+        mv = Move(p["from_sq"], p["to_sq"], 0)     # from/to only, for last-move display
+
+        move_history.append(san)
+        history_log.append({"move": mv, "san": san, "captured": captured_char})
+        eval_history.append({"move_number": len(move_history),
+                             "side": side_label, "cp": eval_after, "move": uci})
+        position_history.append({
+            "move_number": p["ply"],
+            "side": side_label,
+            "move_uci": uci,
+            "move_san": san,
+            "fen_before": p["fen_before"],
+            "fen_after": fen_after,
+            "eval_before": last_eval,
+            "eval_after": eval_after,
+            "classification": None,
+            "best_move_uci": None, "best_move_san": None,
+            "best_move_eval": None, "engine_line": None, "cp_loss": None,
+        })
+        z = compute_zobrist(ba)
+        position_counts[z] = position_counts.get(z, 0) + 1
+        last_eval = eval_after
+
+    # Advance the stored board to the final position (after the last move).
+    b.parse_fen(moves[-1]["fen_after"])
+
+    result_label = _RESULT_LABEL.get(result_raw, "Unknown")
+    white = headers.get("White", "White")
+    black = headers.get("Black", "Black")
+
+    game = {
+        "game_id": new_game_id,
+        "state_version": 0,
+        "board": b,
+        "turn": "w" if b.side == 1 else "b",
+        "human_side": 1,
+        "move_history": move_history,
+        "position_history": position_history,
+        "_last_eval": last_eval,
+        "captured_by_white": captured_by_white,
+        "captured_by_black": captured_by_black,
+        "eval_history": eval_history,
+        "white_time_ms": 0,
+        "black_time_ms": 0,
+        "increment_ms": 0,
+        "last_move_time": None,
+        "game_over": True,
+        "result": result_label,
+        "reason": f"imported ({white} vs {black})",
+        "history_log": history_log,
+        "engine_thinking": False,
+        "engine_depth": 5,
+        "_analysis_triggered": True,       # we trigger the review explicitly below
+        "position_counts": position_counts,
+        "draw_claimable": False,
+        "draw_offer": {"pending": False, "offered_by": None},
+        "ai_declined_draw": False,
+        "last_draw_offer_move": -100,
+        "_search_state": SearchState(),
+        "imported": True,
+        "import_headers": headers,
+    }
+
+    _trigger_analysis(list(position_history))
+    return game
+
+
+# ===========================================================================
 # Routes
 # ===========================================================================
 
@@ -1110,6 +1253,119 @@ def exit_explore_route():
     with _explore_board_lock:
         _explore_board = None
     return jsonify({"status": "ok"})
+
+
+# ===========================================================================
+# Analysis board — set up an arbitrary position and play against the engine's
+# best move ("engine best-move <-> my counter"). Reuses the explore session so
+# the board state is shared with /api/review/explore_move.
+# ===========================================================================
+
+@app.route("/api/setup", methods=["POST"])
+def setup_route():
+    """Start an analysis-board session from an arbitrary FEN. Generalises the
+    explore session, which previously only started from a finished-game move."""
+    global _explore_board
+    data = request.get_json(silent=True) or {}
+    fen = (data.get("fen") or "").strip()
+    if not fen:
+        return jsonify({"error": "No FEN provided."}), 400
+    try:
+        b = Board(); b.parse_fen(fen)
+    except Exception as e:  # noqa: BLE001
+        return jsonify({"error": f"Invalid FEN: {e}"}), 400
+    with _explore_board_lock:
+        _explore_board = b
+    return jsonify({"fen": b.to_fen(), "board": board_to_grid(b),
+                    "side": b.side, "legal_moves": all_legal_moves_map(b)})
+
+
+def _terminal_payload(board):
+    """Grid + reason when the current position has no legal moves."""
+    reason = "checkmate" if is_in_check(board, board.side) else "stalemate"
+    return {"game_over": True, "reason": reason, "fen": board.to_fen(),
+            "board": board_to_grid(board), "legal_moves": {}}
+
+
+@app.route("/api/analysis/best_move", methods=["POST"])
+def analysis_best_move_route():
+    """Engine's best move for the current analysis-board position: one search
+    with a throwaway SearchState (never shares with the live game/analysis).
+
+    Body (all optional):
+      fen   — set/replace the analysis board first (skip a separate /api/setup)
+      play  — when true, also play the move on the shared board and return the
+              new position (enables the engine-move <-> my-counter loop)
+    Returns best_uci/best_san, eval (White POV cp), win_pct and the PV.
+    """
+    global _explore_board
+    data = request.get_json(silent=True) or {}
+    play = bool(data.get("play"))
+    fen = (data.get("fen") or "").strip()
+
+    with _explore_board_lock:
+        if fen:
+            try:
+                nb = Board(); nb.parse_fen(fen)
+            except Exception as e:  # noqa: BLE001
+                return jsonify({"error": f"Invalid FEN: {e}"}), 400
+            _explore_board = nb
+        if _explore_board is None:
+            return jsonify({"error": "No position set. Call /api/setup first."}), 400
+
+        board = _explore_board
+        if not legal_moves(board):
+            return jsonify(_terminal_payload(board))
+
+        try:
+            results = analyse_position(board, max_depth=INTERACTIVE_MAX_DEPTH,
+                                       time_limit=INTERACTIVE_TIME_LIMIT,
+                                       state=SearchState())
+        except Exception as e:  # noqa: BLE001
+            return jsonify({"error": f"Search failed: {e}"}), 500
+        if not results:
+            return jsonify({"error": "No move found."}), 500
+
+        best = results[0]
+        best_move = best["move"]
+        best_uci = str(best_move)
+        score = best["score"]                 # White POV centipawns
+
+        base_fen = board.to_fen()
+        tmp = Board(); tmp.parse_fen(base_fen)
+        try:
+            best_san = to_san(tmp, best_move)
+        except Exception:
+            best_san = best_uci
+
+        pv_board = Board(); pv_board.parse_fen(base_fen)
+        pv_parts = []
+        for pv_move in best.get("pv", [])[:6]:
+            try:
+                pv_parts.append(to_san(pv_board, pv_move))
+            except Exception:
+                break
+            make_move_v2(pv_board, pv_move)
+        pv_line = " ".join(pv_parts) if pv_parts else best_san
+
+        resp = {"best_uci": best_uci, "best_san": best_san,
+                "eval": score, "win_pct": round(_win_pct(score), 1),
+                "pv": pv_line, "played": False, "fen": base_fen}
+
+        if play:
+            make_move_v2(board, best_move)
+            over = not legal_moves(board)
+            resp.update({
+                "played": True, "fen": board.to_fen(),
+                "board": board_to_grid(board),
+                "legal_moves": {} if over else all_legal_moves_map(board),
+                "move": {"from": square_name(best_move.from_sq),
+                         "to": square_name(best_move.to_sq)},
+                "game_over": over,
+                "reason": (("checkmate" if is_in_check(board, board.side)
+                            else "stalemate") if over else None),
+            })
+        return jsonify(resp)
 
 
 # ===========================================================================
@@ -1602,6 +1858,119 @@ def analyse_game_route():
         positions = list(game["position_history"])
     _trigger_analysis(positions)
     return jsonify({"status": "started", "total": len(positions)})
+
+
+# ===========================================================================
+# Import external games for analysis (PGN paste / .pgn upload / PDF / FEN)
+# ===========================================================================
+
+def _import_response(parsed: dict) -> dict:
+    """Install a parsed game and build the JSON payload for the frontend:
+    the fresh game state plus a light summary (headers + move count)."""
+    with _lock:
+        load_imported_game(parsed)
+        state = build_state(game)
+        headers = game.get("import_headers", {})
+        total = len(game["position_history"])
+    return {"status": "started", "total": total,
+            "headers": headers, "state": state}
+
+
+def _pgn_text_from_request():
+    """Pull PGN text from either a JSON {"pgn": "..."} body or an uploaded
+    file field (name 'file' or 'pgn'). Returns the text or None."""
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        txt = data.get("pgn")
+        if txt:
+            return txt
+    for field in ("file", "pgn"):
+        f = request.files.get(field)
+        if f is not None:
+            return f.read().decode("utf-8", errors="replace")
+    # form-encoded fallback
+    return request.form.get("pgn")
+
+
+@app.route("/api/import/pgn", methods=["POST"])
+def import_pgn_route():
+    text = _pgn_text_from_request()
+    if not text or not text.strip():
+        return jsonify({"error": "No PGN provided."}), 400
+    try:
+        parsed = parse_pgn(text)
+    except PGNError as e:
+        return jsonify({"error": f"Could not parse PGN: {e}"}), 400
+    except Exception as e:  # noqa: BLE001
+        return jsonify({"error": f"Unexpected error parsing PGN: {e}"}), 400
+    try:
+        return jsonify(_import_response(parsed))
+    except PGNError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/import/pdf", methods=["POST"])
+def import_pdf_route():
+    f = request.files.get("file") or request.files.get("pdf")
+    if f is None:
+        return jsonify({"error": "No PDF file uploaded."}), 400
+    data = f.read()
+    try:
+        text = extract_pgn_text_from_pdf(data)
+    except RuntimeError as e:
+        # Scanned/imageless PDF, or no PDF library — friendly message.
+        return jsonify({"error": str(e)}), 422
+    try:
+        parsed = parse_pgn(text)
+    except PGNError as e:
+        return jsonify({"error": f"Extracted text isn't a readable PGN: {e}"}), 400
+    try:
+        return jsonify(_import_response(parsed))
+    except PGNError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/import/fen", methods=["POST"])
+def import_fen_route():
+    """Jump to a single position from a FEN. Sets up a finished 0-move game so
+    the board is shown and the Analysis Board / interactive endpoints can pick
+    it up (there are no moves to review, so no analysis is triggered)."""
+    data = request.get_json(silent=True) or {}
+    fen = (data.get("fen") or "").strip()
+    if not fen:
+        return jsonify({"error": "No FEN provided."}), 400
+    try:
+        b = Board(); b.parse_fen(fen)
+    except Exception as e:  # noqa: BLE001
+        return jsonify({"error": f"Invalid FEN: {e}"}), 400
+
+    global game, _current_game_id
+    with _lock:
+        new_game_id = uuid.uuid4().hex
+        _current_game_id = new_game_id
+        _reset_precomp(new_game_id)
+        init_eval = _display_eval(b)
+        game = {
+            "game_id": new_game_id, "state_version": 0, "board": b,
+            "turn": "w" if b.side == 1 else "b", "human_side": b.side,
+            "move_history": [], "position_history": [], "_last_eval": init_eval,
+            "captured_by_white": [], "captured_by_black": [],
+            "eval_history": [{"move_number": 0, "side": "w" if b.side == 1 else "b",
+                              "cp": init_eval, "move": None}],
+            "white_time_ms": 0, "black_time_ms": 0, "increment_ms": 0,
+            "last_move_time": None, "game_over": True,
+            "result": "Setup position", "reason": "imported FEN",
+            "history_log": [], "engine_thinking": False, "engine_depth": 5,
+            "_analysis_triggered": True, "position_counts": {compute_zobrist(b): 1},
+            "draw_claimable": False,
+            "draw_offer": {"pending": False, "offered_by": None},
+            "ai_declined_draw": False, "last_draw_offer_move": -100,
+            "_search_state": SearchState(), "imported": True, "import_headers": {"FEN": fen},
+        }
+        state = build_state(game)
+    return jsonify({"status": "ok", "fen": b.to_fen(),
+                    "board": board_to_grid(b),
+                    "legal_moves": all_legal_moves_map(b), "state": state})
 
 
 @app.route("/api/analysis_progress", methods=["GET"])
