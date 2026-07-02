@@ -681,6 +681,12 @@ def nnue_evaluate(accumulator,side_to_move,weights):
     h1=_clipped_relu(h0@weights.W2+weights.b2)
     out=h1@weights.Wout+weights.bout
     cp=int(round(float(out[0])*NNUE_SCALE))
+    # Standard NNUE convention: the concat is stm-perspective-first, so the net
+    # output is STM-RELATIVE (positive = good for the side to move). evaluate()
+    # must return a WHITE-RELATIVE score (search does evaluate()*board.side), so
+    # convert stm-relative -> white-relative here. This REQUIRES that training
+    # labels are stm-relative too (see nnue_train._play_game / train target); if
+    # the labels are white-relative this flip inverts every black-to-move node.
     return cp if side_to_move==1 else -cp
 
 _nnue_weights: Optional[NNUEWeights]=None
@@ -792,13 +798,17 @@ class SearchState:
       - Call reset_killers_and_history() at the start of each fresh top-level
         search call to clear search-order state without flushing the TT.
     """
-    __slots__=('tt','killers','history_table','nodes_searched')
+    __slots__=('tt','killers','history_table','nodes_searched','last_score')
 
     def __init__(self):
         self.tt: dict={}
         self.killers: List=[[None,None] for _ in range(MAX_KILLERS_PLY)]
         self.history_table: List=[[0]*120 for _ in range(13)]
         self.nodes_searched: int=0
+        # Root score (side-to-move relative) of the most recent search. Inert for
+        # play; used by NNUE data-gen to label positions with the *search* score
+        # (depth-N knowledge) instead of the static eval.
+        self.last_score: int=0
 
     def reset_killers_and_history(self):
         self.killers=[[None,None] for _ in range(MAX_KILLERS_PLY)]
@@ -1073,6 +1083,7 @@ def iterative_deepening(board,max_depth,tm=None,state=None):
         nps=int(nodes/dt) if dt>0 else 0
         print(f"  depth {depth:2d} | {str(best_move):6s} | score {(prev_score if side==1 else -prev_score):+6d}cp | {nodes:>8,d} nodes | {dt:.2f}s | {nps:,} n/s")
     print(f"  --- total nodes: {state.nodes_searched:,} ---")
+    state.last_score=prev_score  # inert for play; read by NNUE data-gen for search-score labels
     if best_move is None:
         lm=legal_moves(board)
         if lm: best_move=lm[0]
