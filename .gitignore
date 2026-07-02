@@ -5,6 +5,8 @@
 # Build document / private notes
 prompt.md
 ROADMAP_SESSIONS.md
+LANE_B_HANDOFF.md
+LANE_A_FINDINGS.md
 
 # ── Python ────────────────────────────────────
 __pycache__/
@@ -76,3 +78,8 @@ scratch/
 
 # A/B baseline copy (transient)
 yourfish_base.py
+
+# ── Reference engines / tooling binaries (large, machine-specific) ──
+tools/
+stockfish*.exe
+*.nnue
