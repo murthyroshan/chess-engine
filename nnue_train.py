@@ -47,6 +47,8 @@ from yourfish import (
     load_nnue, INF,
     OPENING_BOOK,
     _configure_utf8_stdout,
+    is_square_attacked, sq, file_of, rank_of, get_game_phase,
+    wP, bP, wK, bK,
 )
 
 # ============================================================
@@ -233,8 +235,56 @@ class AdamOptimizer:
 # TRAINING LOOP
 # ============================================================
 
+# ============================================================
+# LEVER-3: king-safety term folded into the training TARGET
+# ============================================================
+# The OOD failure (memory yourfish-nnue-findings): search walks the king out and
+# the net OVERVALUES the exposed-king position (ranks Ke2 +218 vs correct -49).
+# Lever (2) data coverage + full convergence did NOT fix it (Step 1: still -759).
+# This amplifies the king-danger signal directly in the regression target so the
+# net is taught to distrust king-exposed positions. It is near-zero for
+# symmetric/safe positions and only bites when a king is genuinely exposed.
+def _king_danger(board, king_color: int) -> float:
+    """Non-negative danger score for `king_color`'s king (bigger = more exposed):
+    king off its back rank + enemy attack pressure on the king ring + open files."""
+    mb = board.mailbox
+    kp = wK if king_color == 1 else bK
+    ks = next((s for s in range(20, 100) if mb[s] == kp), None)
+    if ks is None:
+        return 0.0
+    r, f = rank_of(ks), file_of(ks)
+    adv = max(0, r - 1) if king_color == 1 else max(0, 8 - r)  # ranks off home back rank
+    enemy = -king_color
+    attackers = 0
+    for dr in (-1, 0, 1):
+        for df in (-1, 0, 1):
+            nr, nf = r + dr, f + df
+            if 1 <= nr <= 8 and 0 <= nf <= 7 and is_square_attacked(board, sq(nr, nf), enemy):
+                attackers += 1
+    fp = wP if king_color == 1 else bP
+    open_files = 0
+    for df in (-1, 0, 1):
+        nf = f + df
+        if 0 <= nf <= 7 and not any(mb[sq(rr, nf)] == fp for rr in range(1, 9)):
+            open_files += 1
+    return adv * 25.0 + attackers * 40.0 + open_files * 15.0
+
+
+def _king_safety_delta_white(fen: str) -> float:
+    """White-relative king-safety adjustment for one FEN (+ = Black king more
+    exposed = good for White), phase-weighted so it only bites with pieces on."""
+    try:
+        b = Board(); b.parse_fen(fen)
+    except Exception:
+        return 0.0
+    pf = get_game_phase(b) / 24.0
+    return (_king_danger(b, -1) - _king_danger(b, 1)) * pf
+
+
 def train(data_file="training_data.csv", epochs=10, batch_size=256,
-          learning_rate=1e-3, output_weights="weights.npy") -> None:
+          learning_rate=1e-3, output_weights="weights.npy",
+          king_safety_weight: float = 0.0,
+          init_weights: Optional[str] = None, epoch_offset: int = 0) -> None:
     print(f"[Train] Loading {data_file}...")
     fens: List[str] = []; scores: List[float] = []; results: List[float] = []
     with open(data_file, newline="", encoding="utf-8") as f:
@@ -262,6 +312,18 @@ def train(data_file="training_data.csv", epochs=10, batch_size=256,
         [0.6 * scores[i] + 0.4 * (results[i] * _stm_sign(fens[i])) * 600.0 for i in range(n)],
         dtype=np.float32)
 
+    if king_safety_weight > 0.0:
+        print(f"[Train] Folding king-safety term into targets (lever 3, weight={king_safety_weight})...")
+        kt0 = time.time()
+        ks_adj = np.array(
+            [king_safety_weight * _stm_sign(fens[i]) * _king_safety_delta_white(fens[i]) for i in range(n)],
+            dtype=np.float32)
+        targets = np.clip(targets + ks_adj, -2000.0, 2000.0).astype(np.float32)
+        nz = int(np.count_nonzero(np.abs(ks_adj) > 1e-3))
+        print(f"[Train]   applied to {nz}/{n} positions "
+              f"(mean|adj|={float(np.mean(np.abs(ks_adj))):.1f}cp, "
+              f"max|adj|={float(np.max(np.abs(ks_adj))):.1f}cp) in {time.time()-kt0:.1f}s")
+
     print("[Train] Computing features...")
     ft0 = time.time()
     wfl: List = []; bfl: List = []; sides: List[int] = []; valid: List[bool] = []
@@ -272,7 +334,16 @@ def train(data_file="training_data.csv", epochs=10, batch_size=256,
     vi = [i for i, v in enumerate(valid) if v]
     print(f"[Train] Features done ({time.time()-ft0:.1f}s). Valid: {len(vi)}/{n}")
 
+    # Free the raw text/label lists (~80MB) now that targets + features are built;
+    # they are unused in the epoch loop. Keeps peak RAM down on tight-memory hosts.
+    del fens, scores, results
+    import gc; gc.collect()
+
     weights = NNUEWeights(random_init=True)
+    if init_weights and os.path.exists(init_weights):
+        weights.load_weights(init_weights)
+        print(f"[Train] Resumed from {init_weights} (epoch offset {epoch_offset}; "
+              f"epochs {epoch_offset+1}..{epoch_offset+epochs} of {epoch_offset+epochs})")
     opt = AdamOptimizer(learning_rate)
     W1=weights.W1; b1=weights.b1; W2=weights.W2; b2=weights.b2; Wout=weights.Wout; bout=weights.bout
 
@@ -320,8 +391,9 @@ def train(data_file="training_data.csv", epochs=10, batch_size=256,
                 print(f"  Epoch {epoch}/{epochs}  batch {bc}/{nb}  avg_loss={epoch_loss/bc:.4f}")
 
         weights.W1=W1; weights.b1=b1; weights.W2=W2; weights.b2=b2; weights.Wout=Wout; weights.bout=bout
-        print(f"Epoch {epoch}/{epochs}  avg_loss={epoch_loss/max(bc,1):.4f}  ({time.time()-et0:.1f}s)")
-        weights.save_weights(output_weights.replace(".npy", f"_epoch{epoch}.npy"))
+        ep = epoch + epoch_offset  # absolute epoch number across resumes
+        print(f"Epoch {ep}/{epoch_offset+epochs}  avg_loss={epoch_loss/max(bc,1):.4f}  ({time.time()-et0:.1f}s)")
+        weights.save_weights(output_weights.replace(".npy", f"_epoch{ep}.npy"))
 
     weights.save_weights(output_weights)
     print(f"[Train] Complete. Final weights: {output_weights}")
@@ -351,6 +423,13 @@ def _build_parser():
     p.add_argument("--batch-size", type=int, default=256, help="Mini-batch size (default: 256)")
     p.add_argument("--lr", type=float, default=1e-3, help="Adam learning rate (default: 0.001)")
     p.add_argument("--weights", default="weights.npy", help="Output weights file (default: weights.npy)")
+    p.add_argument("--king-safety-weight", type=float, default=0.0,
+                   help="Lever-3: weight of the king-safety term folded into the training target\n"
+                        "(0.0=off; ~1.5 teaches the net to distrust king-exposed positions)")
+    p.add_argument("--init-weights", default=None,
+                   help="Resume: initialize from these weights instead of random init")
+    p.add_argument("--epoch-offset", type=int, default=0,
+                   help="Resume: absolute epoch number already completed (snapshot numbering continues from here)")
     return p
 
 
@@ -367,7 +446,9 @@ def main():
                                append=args.append)
     if args.train:
         train(data_file=args.data, epochs=args.epochs, batch_size=args.batch_size,
-              learning_rate=args.lr, output_weights=args.weights)
+              learning_rate=args.lr, output_weights=args.weights,
+              king_safety_weight=args.king_safety_weight,
+              init_weights=args.init_weights, epoch_offset=args.epoch_offset)
 
 
 if __name__ == "__main__":
