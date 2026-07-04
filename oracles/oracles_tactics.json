@@ -1,0 +1,50 @@
+{
+  "note": "Descriptive search fixtures (fixed depth, no time limit, random.seed(0)). Functional check: Rust search should find the same move/mate; exact score match not required if ordering differs.",
+  "positions": {
+    "mate_in_1_backrank": {
+      "depth": 4,
+      "best_move": "a1a8",
+      "score_stm": 999999,
+      "score_white": 999999,
+      "side": 1,
+      "fen": "6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1",
+      "seconds": 0.02
+    },
+    "italian_kingwalk_regression": {
+      "depth": 6,
+      "best_move": "g8f6",
+      "score_stm": 29,
+      "score_white": -29,
+      "side": -1,
+      "fen": "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 0 4",
+      "seconds": 3.69
+    },
+    "kiwipete": {
+      "depth": 6,
+      "best_move": "d5e6",
+      "score_stm": 54,
+      "score_white": 54,
+      "side": 1,
+      "fen": "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+      "seconds": 45.14
+    },
+    "win_a_piece": {
+      "depth": 6,
+      "best_move": "d1f3",
+      "score_stm": 0,
+      "score_white": 0,
+      "side": 1,
+      "fen": "rnbqkb1r/pppp1ppp/5n2/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR w KQkq - 0 1",
+      "seconds": 6.43
+    },
+    "kq_v_k_drive": {
+      "depth": 6,
+      "best_move": "e2d3",
+      "score_stm": 1024,
+      "score_white": 1024,
+      "side": 1,
+      "fen": "8/8/8/4k3/8/8/4KQ2/8 w - - 0 1",
+      "seconds": 1.75
+    }
+  }
+}
