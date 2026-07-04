@@ -140,15 +140,24 @@ class LichessBot:
 
     Only this class needs the network. It is intentionally not started at import
     time; call `run()` from a `__main__` guard with a real token.
+
+    A `session` can be injected (any object exposing requests-style `get`/`post`)
+    to unit-test the streaming/decision flow offline without a token or network.
     """
 
-    def __init__(self, token: str, cfg: Optional[BotConfig] = None):
+    def __init__(self, token: str, cfg: Optional[BotConfig] = None, session=None):
         if not token:
             raise ValueError("a Lichess BOT API token is required")
         self.token = token
         self.cfg = cfg or BotConfig()
-        self._session = None          # lazily created in run()
+        self._session = session       # injected (tests) or lazily created in _http()
         self.bot_id: Optional[str] = None
+        self._active = set()          # game ids currently being played
+        self._active_lock = None      # lazily created threading.Lock
+
+    def _log(self, msg: str) -> None:
+        import time
+        print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
     # -- HTTP plumbing (lazy import so the module stays import-safe) ----------
     def _http(self):
@@ -165,74 +174,176 @@ class LichessBot:
             self._session = s
         return self._session
 
+    @staticmethod
+    def _ok(resp) -> bool:
+        return getattr(resp, "status_code", 200) < 400
+
+    def upgrade_account(self) -> bool:
+        """Irreversibly upgrade this (fresh, gameless) account to a BOT account.
+        One-time setup; safe to re-run (Lichess returns an error if already a bot)."""
+        r = self._http().post(f"{LICHESS_API}/api/bot/account/upgrade")
+        ok = self._ok(r)
+        self._log("account upgrade: " + ("OK — now a BOT account" if ok
+                  else f"FAILED ({getattr(r,'status_code','?')}: {str(getattr(r,'text',''))[:200]})"))
+        return ok
+
     def accept_challenge(self, challenge_id: str) -> None:
         self._http().post(f"{LICHESS_API}/api/challenge/{challenge_id}/accept")
+        self._log(f"accepted challenge {challenge_id}")
 
     def decline_challenge(self, challenge_id: str) -> None:
         self._http().post(f"{LICHESS_API}/api/challenge/{challenge_id}/decline")
+        self._log(f"declined challenge {challenge_id}")
+
+    def create_challenge(self, username: str, clock_limit: int = 300,
+                         clock_increment: int = 3, rated: bool = False,
+                         color: str = "random", variant: str = "standard") -> bool:
+        """Challenge another player/bot to a game (for bot-vs-bot fights). When
+        they accept, a gameStart arrives on our event stream and we play it."""
+        data = {"rated": "true" if rated else "false",
+                "clock.limit": clock_limit, "clock.increment": clock_increment,
+                "color": color, "variant": variant}
+        r = self._http().post(f"{LICHESS_API}/api/challenge/{username}", data=data)
+        ok = self._ok(r)
+        self._log(f"challenge -> {username} "
+                  f"({clock_limit // 60}+{clock_increment}, {'rated' if rated else 'casual'}): "
+                  + ("sent" if ok else f"FAILED {getattr(r,'status_code','?')} "
+                     f"{str(getattr(r,'text',''))[:150]}"))
+        return ok
 
     def send_move(self, game_id: str, uci: str) -> None:
-        self._http().post(f"{LICHESS_API}/api/bot/game/{game_id}/move/{uci}")
+        r = self._http().post(f"{LICHESS_API}/api/bot/game/{game_id}/move/{uci}")
+        if not self._ok(r):
+            self._log(f"move {uci} rejected in {game_id}: "
+                      f"{getattr(r,'status_code','?')} {str(getattr(r,'text',''))[:120]}")
 
     def play_game(self, game_id: str) -> None:
         """Stream one game and answer with engine moves until it ends.
 
         Each gameState carries the full UCI move list and both clocks, so we
         rebuild the board from scratch every state (cheap, and immune to missed
-        events) and only move when it is our turn.
+        events) and only move when it is our turn. `initialFen` (from `gameFull`)
+        is honoured so from-position games start from the right board.
         """
         import json
         from yourfish import SearchState, legal_moves
         sess = self._http()
         state = SearchState()
         url = f"{LICHESS_API}/api/bot/game/stream/{game_id}"
-        with sess.get(url, stream=True) as resp:
-            white_id = None
-            for raw in resp.iter_lines():
-                if not raw:
-                    continue
-                event = json.loads(raw)
-                if event.get("type") == "gameFull":
-                    white_id = ((event.get("white") or {}).get("id"))
-                    gs = event.get("state", {})
-                elif event.get("type") == "gameState":
-                    gs = event
-                else:
-                    continue
-                if gs.get("status", "started") not in ("started", "created"):
-                    break
-                board = moves_to_board(gs.get("moves", ""))
-                side = "w" if board.side == 1 else "b"
-                if my_side(white_id, self.bot_id) != side:
-                    continue                              # not our turn
-                if not legal_moves(board):
-                    break
-                mt = clock_to_movetime(gs.get("wtime", 0), gs.get("btime", 0),
-                                       gs.get("winc", 0), gs.get("binc", 0),
-                                       side, self.cfg)
-                uci = pick_move_uci(board, mt, self.cfg, state=state)
-                if uci:
-                    self.send_move(game_id, uci)
+        white_id = None
+        start_fen = STARTPOS_FEN
+        try:
+            with sess.get(url, stream=True) as resp:
+                for raw in resp.iter_lines():
+                    if not raw:
+                        continue
+                    event = json.loads(raw)
+                    etype = event.get("type")
+                    if etype == "gameFull":
+                        white_id = ((event.get("white") or {}).get("id"))
+                        ifen = event.get("initialFen") or "startpos"
+                        start_fen = STARTPOS_FEN if ifen == "startpos" else ifen
+                        gs = event.get("state", {})
+                        self._log(f"game {game_id}: we are "
+                                  f"{'White' if my_side(white_id, self.bot_id)=='w' else 'Black'}")
+                    elif etype == "gameState":
+                        gs = event
+                    else:  # chatLine, opponentGone, etc.
+                        continue
+                    status = gs.get("status", "started")
+                    if status not in ("started", "created"):
+                        self._log(f"game {game_id} ended: {status}")
+                        break
+                    board = moves_to_board(gs.get("moves", ""), start_fen)
+                    side = "w" if board.side == 1 else "b"
+                    if my_side(white_id, self.bot_id) != side:
+                        continue                              # not our turn
+                    if not legal_moves(board):
+                        break
+                    mt = clock_to_movetime(gs.get("wtime", 0), gs.get("btime", 0),
+                                           gs.get("winc", 0), gs.get("binc", 0),
+                                           side, self.cfg)
+                    uci = pick_move_uci(board, mt, self.cfg, state=state)
+                    if uci:
+                        self._log(f"game {game_id}: play {uci} ({mt}ms)")
+                        self.send_move(game_id, uci)
+        except Exception as e:  # network drop / malformed state: log & release the game
+            self._log(f"game {game_id} stream error: {e!r}")
+        finally:
+            self._discard_active(game_id)
 
-    def run(self) -> None:
-        """Main event loop: accept wanted challenges, play started games."""
+    # -- concurrency bookkeeping (one worker per game) -----------------------
+    def _mark_active(self, game_id: str) -> bool:
+        """Reserve a game id; returns False if it is already being played."""
+        import threading
+        if self._active_lock is None:
+            self._active_lock = threading.Lock()
+        with self._active_lock:
+            if game_id in self._active:
+                return False
+            self._active.add(game_id)
+            return True
+
+    def _discard_active(self, game_id: str) -> None:
+        if self._active_lock is None:
+            self._active.discard(game_id)
+            return
+        with self._active_lock:
+            self._active.discard(game_id)
+
+    def _start_game(self, game_id: str) -> None:
+        """Spawn a background worker to play one game (override in tests)."""
+        import threading
+        if not self._mark_active(game_id):
+            return
+        threading.Thread(target=self.play_game, args=(game_id,), daemon=True).start()
+
+    def run(self, reconnect: bool = True) -> None:
+        """Main event loop: accept wanted challenges, play started games.
+
+        Games run in their own worker threads so one game never blocks accepting
+        the next challenge. The event stream auto-reconnects with backoff on drop
+        (set `reconnect=False` in tests so a finite fake stream terminates)."""
         import json
+        import time
         sess = self._http()
-        self.bot_id = (sess.get(f"{LICHESS_API}/api/account").json() or {}).get("id")
-        with sess.get(f"{LICHESS_API}/api/stream/event", stream=True) as resp:
-            for raw in resp.iter_lines():
-                if not raw:
-                    continue
-                event = json.loads(raw)
-                etype = event.get("type")
-                if etype == "challenge":
-                    ch = event["challenge"]
-                    if should_accept_challenge(ch, self.cfg):
-                        self.accept_challenge(ch["id"])
-                    else:
-                        self.decline_challenge(ch["id"])
-                elif etype == "gameStart":
-                    self.play_game(event["game"]["id"])
+        try:
+            self.bot_id = (sess.get(f"{LICHESS_API}/api/account").json() or {}).get("id")
+        except Exception:
+            self.bot_id = None
+        self._log(f"connected as '{self.bot_id}' — waiting for challenges "
+                  f"(rated={self.cfg.accept_rated}, casual={self.cfg.accept_casual})")
+        backoff = 1
+        while True:
+            try:
+                with sess.get(f"{LICHESS_API}/api/stream/event", stream=True) as resp:
+                    backoff = 1
+                    for raw in resp.iter_lines():
+                        if not raw:
+                            continue
+                        event = json.loads(raw)
+                        etype = event.get("type")
+                        if etype == "challenge":
+                            ch = event["challenge"]
+                            if should_accept_challenge(ch, self.cfg):
+                                self.accept_challenge(ch["id"])
+                            else:
+                                tc = ch.get("timeControl") or {}
+                                self._log(f"declining {ch.get('id')}: "
+                                          f"rated={ch.get('rated')} "
+                                          f"variant={(ch.get('variant') or {}).get('key')} "
+                                          f"tc={tc.get('type')} "
+                                          f"limit={tc.get('limit')} inc={tc.get('increment')}")
+                                self.decline_challenge(ch["id"])
+                        elif etype == "gameStart":
+                            self._start_game(event["game"]["id"])
+            except Exception as e:
+                self._log(f"event stream error: {e!r}")
+            if not reconnect:
+                break
+            time.sleep(min(backoff, 30))
+            backoff = min(backoff * 2, 30)
+            self._log("reconnecting to event stream…")
 
 
 def main() -> None:
@@ -242,11 +353,38 @@ def main() -> None:
     parser.add_argument("--token", default=os.environ.get("LICHESS_TOKEN"),
                         help="Lichess BOT API token (or set LICHESS_TOKEN).")
     parser.add_argument("--rated", action="store_true", help="Accept rated games.")
+    parser.add_argument("--upgrade", action="store_true",
+                        help="One-time: upgrade this fresh account to a BOT account, then exit.")
+    parser.add_argument("--max-move-ms", type=int, default=2500,
+                        help="Cap on think-time per move in ms (default 2500; lower = snappier/weaker)")
+    parser.add_argument("--min-move-ms", type=int, default=50,
+                        help="Floor on think-time per move in ms (default 50)")
+    parser.add_argument("--challenge", default=None, metavar="USERNAME",
+                        help="Challenge this player/bot on startup (bot-vs-bot fight), then play.")
+    parser.add_argument("--clock", default="5+3", metavar="M+S",
+                        help="Clock for --challenge as minutes+seconds (default 5+3).")
     args = parser.parse_args()
     if not args.token:
         parser.error("a token is required (--token or LICHESS_TOKEN)")
-    cfg = BotConfig(accept_rated=args.rated)
-    LichessBot(args.token, cfg).run()
+    cfg = BotConfig(accept_rated=args.rated,
+                    max_movetime_ms=args.max_move_ms, min_movetime_ms=args.min_move_ms)
+    bot = LichessBot(args.token, cfg)
+    if args.upgrade:
+        bot.upgrade_account()
+        return
+    if args.challenge:
+        try:
+            mins, secs = (int(x) for x in args.clock.split("+"))
+        except Exception:
+            parser.error("--clock must look like M+S, e.g. 5+3")
+        # bot_id is needed by play_game; run() sets it, but fetch it now too.
+        try:
+            bot.bot_id = (bot._http().get(f"{LICHESS_API}/api/account").json() or {}).get("id")
+        except Exception:
+            pass
+        bot.create_challenge(args.challenge, clock_limit=mins * 60,
+                             clock_increment=secs, rated=args.rated)
+    bot.run()
 
 
 if __name__ == "__main__":
