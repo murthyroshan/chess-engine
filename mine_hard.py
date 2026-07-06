@@ -17,11 +17,10 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ab_harness import UciEngine
+from ab_harness import UciEngine, find_engine_exe
 from yourfish import (Board, announce_result, compute_zobrist, legal_moves,
                       make_move_v2, parse_human_move)
 
-ENGINE_EXE = os.path.join("engine", "target_dev", "release", "yourfish.exe")
 STARTPOS = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
 
@@ -111,8 +110,20 @@ def main():
     ap.add_argument("--max-label", type=int, default=8000)
     args = ap.parse_args()
 
-    nnue = ScoringEngine(f"{ENGINE_EXE} --nnue {args.nnue}", "nnue")
-    hand = ScoringEngine(ENGINE_EXE, "hand")
+    # Validate every input UP FRONT: the game+label loop runs for hours, and a
+    # missing file must fail now, not after the work is done (or worse, mine
+    # handcrafted-vs-handcrafted games as "NNUE losses" on a bad weights path).
+    engine_exe = find_engine_exe()
+    if engine_exe is None:
+        sys.exit("[mine] Rust engine not built (engine/target*/release/"
+                 "yourfish.exe missing; set YOURFISH_EXE to override)")
+    if not os.path.exists(args.nnue):
+        sys.exit(f"[mine] NNUE weights not found: {args.nnue}")
+    if not os.path.exists(args.base_csv):
+        sys.exit(f"[mine] base csv not found: {args.base_csv} (pass --base-csv)")
+
+    nnue = ScoringEngine(f'"{engine_exe}" --nnue "{args.nnue}"', "nnue")
+    hand = ScoringEngine(f'"{engine_exe}"', "hand")
 
     mined = []  # (fen, result_white_relative)
     w = l = d = 0

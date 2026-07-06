@@ -54,6 +54,23 @@ from yourfish import (
 
 START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
+
+def find_engine_exe():
+    """Absolute path to the Rust engine binary, or None if not built.
+
+    Probes both cargo target dirs (target_dev is used while a running exe
+    locks target/release) so every consumer agrees on one lookup instead of
+    hardcoding one dir each. Override with the YOURFISH_EXE env var.
+    """
+    env = os.environ.get("YOURFISH_EXE")
+    if env:
+        return env if os.path.exists(env) else None
+    for tdir in ("target", "target_dev"):
+        p = os.path.join(_HERE, "engine", tdir, "release", "yourfish.exe")
+        if os.path.exists(p):
+            return p
+    return None
+
 # Balanced opening lines (UCI) for game diversity. Each game starts from one of
 # these; colours are swapped every game so both engines play both sides of each.
 OPENINGS = [
@@ -133,16 +150,18 @@ class UciEngine:
         self._send("isready")
         self._wait("readyok", 15)
 
-    def bestmove(self, moves_uci, depth=None, movetime=None, timeout=120.0):
-        """Send the position (startpos + moves) and return the engine's bestmove
-        UCI string, or None on timeout/no-move."""
+    def bestmove(self, moves_uci, depth=None, movetime=None, timeout=120.0,
+                 start_fen=None):
+        """Send the position (startpos + moves, or `start_fen` + moves) and
+        return the engine's bestmove UCI string, or None on timeout/no-move."""
         # Drain any stale output first.
         while not self._q.empty():
             try:
                 self._q.get_nowait()
             except queue.Empty:
                 break
-        pos = "position startpos"
+        pos = ("position startpos" if start_fen is None
+               else f"position fen {start_fen}")
         if moves_uci:
             pos += " moves " + " ".join(moves_uci)
         self._send(pos)

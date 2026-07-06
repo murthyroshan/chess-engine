@@ -206,9 +206,9 @@ check("rejected move is logged (not raised)",
 
 # ------------------------------------------- external engine (M8 bridge) ---
 print("-- play_game: external UCI engine (Rust) --")
-_RUST_EXE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "engine", "target", "release", "yourfish.exe")
-if os.path.exists(_RUST_EXE):
+from ab_harness import find_engine_exe
+_RUST_EXE = find_engine_exe()   # probes target/ AND target_dev/ builds
+if _RUST_EXE:
     game = [
         nd({"type": "gameFull", "id": "Gr", "white": {"id": "yfbot"}, "black": {"id": "opp"},
             "initialFen": "startpos",
@@ -230,7 +230,7 @@ if os.path.exists(_RUST_EXE):
     _cl.quit()
     check("engine subprocess exits on quit", _cl._proc.poll() is not None)
 else:
-    print("  SKIP: Rust engine not built (engine/target/release/yourfish.exe)")
+    print("  SKIP: Rust engine not built (engine/target*/release/yourfish.exe)")
 
 
 print(f"\n=== Results: {'all passed' if _fail == 0 else str(_fail) + ' FAILED'} ===")

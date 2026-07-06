@@ -141,75 +141,37 @@ def my_side(white_id: Optional[str], my_id: Optional[str]) -> str:
 class UciEngineClient:
     """Persistent UCI subprocess for one game (keeps the engine's TT warm).
 
-    Same pattern as ab_harness.UciEngine: line-buffered text pipes, a daemon
-    reader thread feeding a queue, uci/uciok + isready/readyok handshake.
-    Used when BotConfig.engine_cmd is set (e.g. the Rust engine binary);
-    the Python board remains the referee for turn/legality either way.
+    Thin wrapper over ab_harness.UciEngine (imported lazily to keep this
+    module import-light) rather than a re-implementation: the harness class
+    already strips Windows path quotes, RAISES on a failed uci/readyok
+    handshake (so play_game's spawn-time fallback actually fires for a wedged
+    binary, not just a missing one), raises when the process has died, and
+    drains stale queue lines before each query (so a late bestmove from a
+    timed-out search can never be mistaken for the answer to the next one).
+    The Python board remains the referee for turn/legality either way.
     """
 
     def __init__(self, cmd: str):
-        import queue
-        import shlex
-        import subprocess
-        import threading
-        self._proc = subprocess.Popen(
-            shlex.split(cmd, posix=False), text=True, bufsize=1,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL)
-        self._q: "queue.Queue[str]" = queue.Queue()
+        from ab_harness import UciEngine
+        self._eng = UciEngine(cmd, name="external")
+        self._eng.new_game()
 
-        def _reader():
-            for line in self._proc.stdout:
-                self._q.put(line.rstrip("\n"))
-
-        threading.Thread(target=_reader, daemon=True).start()
-        self._send("uci")
-        self._wait_for("uciok", timeout=15.0)
-        self._send("isready")
-        self._wait_for("readyok", timeout=15.0)
-        self._send("ucinewgame")
-
-    def _send(self, line: str) -> None:
-        self._proc.stdin.write(line + "\n")
-        self._proc.stdin.flush()
-
-    def _wait_for(self, token: str, timeout: float) -> Optional[str]:
-        import queue
-        import time
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                line = self._q.get(timeout=max(0.05, deadline - time.time()))
-            except queue.Empty:
-                return None
-            if line.startswith(token):
-                return line
-        return None
+    @property
+    def _proc(self):
+        return self._eng.proc
 
     def bestmove(self, start_fen: str, moves_str: str,
                  movetime_ms: int) -> Optional[str]:
-        """position + go movetime -> the engine's UCI move (None on timeout)."""
-        pos = ("position startpos" if start_fen == STARTPOS_FEN
-               else f"position fen {start_fen}")
-        if moves_str.strip():
-            pos += " moves " + moves_str.strip()
-        self._send(pos)
-        self._send(f"go movetime {movetime_ms}")
-        line = self._wait_for("bestmove", timeout=movetime_ms / 1000.0 + 10.0)
-        if not line:
-            return None
-        parts = line.split()
-        return parts[1] if len(parts) > 1 and parts[1] != "0000" else None
+        """position + go movetime -> the engine's UCI move (None on timeout).
+        Raises if the engine process has died (caller falls back in-process)."""
+        fen = None if start_fen == STARTPOS_FEN else start_fen
+        uci = self._eng.bestmove(moves_str.split(), movetime=movetime_ms,
+                                 timeout=movetime_ms / 1000.0 + 10.0,
+                                 start_fen=fen)
+        return uci if uci and uci != "0000" else None
 
     def quit(self) -> None:
-        try:
-            self._send("quit")
-            self._proc.wait(timeout=5)
-        except Exception:
-            try:
-                self._proc.kill()
-            except Exception:
-                pass
+        self._eng.quit()
 
 
 class LichessBot:
@@ -352,14 +314,28 @@ class LichessBot:
                     mt = clock_to_movetime(gs.get("wtime", 0), gs.get("btime", 0),
                                            gs.get("winc", 0), gs.get("binc", 0),
                                            side, self.cfg)
+                    # Invariant: our turn ALWAYS produces a move. Every external
+                    # failure mode (dead process, timeout/no bestmove, illegal
+                    # move) degrades to the in-process engine instead of
+                    # silently skipping the turn and flagging.
+                    uci = None
                     if client is not None:
-                        uci = client.bestmove(start_fen, gs.get("moves", ""), mt)
+                        try:
+                            uci = client.bestmove(start_fen, gs.get("moves", ""), mt)
+                        except Exception as e:
+                            self._log(f"game {game_id}: external engine died "
+                                      f"({e!r}); in-process engine takes over")
+                            client.quit()
+                            client = None
                         # Referee: never trust an external move blindly.
                         if uci and not any(str(m) == uci for m in legal_moves(board)):
                             self._log(f"game {game_id}: external engine gave "
                                       f"illegal {uci!r}?! falling back in-process")
-                            uci = pick_move_uci(board, mt, self.cfg, state=state)
-                    else:
+                            uci = None
+                        elif uci is None and client is not None:
+                            self._log(f"game {game_id}: external engine gave no "
+                                      f"move; falling back in-process")
+                    if uci is None:
                         uci = pick_move_uci(board, mt, self.cfg, state=state)
                     if uci:
                         self._log(f"game {game_id}: play {uci} ({mt}ms)")

@@ -2,7 +2,9 @@
 //! `_play_game`/`generate_training_data` (lines 61-183), emitting the exact
 //! CSV the Python trainer consumes: header `fen,score,result`, one row per
 //! labeled position, score = depth-N search score, SIDE-TO-MOVE relative,
-//! clamped to ±2000; result = White-relative game outcome (+1/0/-1).
+//! clamped to ±2000; result = White-relative game outcome (+1/0/-1) for rows
+//! on the played line. Tree-kid rows (lever 1) were never part of the played
+//! game, so they get a score-derived pseudo-result instead of the game's.
 //!
 //! OOD-coverage levers ported as-is:
 //!   random_openings  N unlabeled random plies at the start (opening diversity)
@@ -70,7 +72,7 @@ fn play_game(
     tree_kids: u32,
     quiet_only: bool,
     rng: &mut Rng,
-) -> Vec<(String, i32, i32)> {
+) -> Vec<(String, i32, f32)> {
     let mut board = Board::startpos();
     // Fresh state per game so games don't cross-contaminate TTs (Python parity).
     let mut state = SearchState::new(hash_mb);
@@ -88,7 +90,9 @@ fn play_game(
     }
 
     state.reps = vec![board.key];
-    let mut positions: Vec<(String, i32)> = Vec::with_capacity(128);
+    // (fen, score, per-row result): None = the played game's outcome, filled
+    // in at the end; Some(r) = a tree-kid pseudo-result fixed at push time.
+    let mut positions: Vec<(String, i32, Option<f32>)> = Vec::with_capacity(128);
     let mut result = 0i32;
 
     for _ in 0..MAX_MOVES {
@@ -112,7 +116,7 @@ fn play_game(
         if !quiet_only || is_quiet {
             // stm-relative SEARCH score, clamped so mate scores don't blow up
             // the regression target (Python parity).
-            positions.push((fen, state.last_score.clamp(-2000, 2000)));
+            positions.push((fen, state.last_score.clamp(-2000, 2000), None));
         }
 
         // Tree labeling (lever 1): also label up to `tree_kids` random OTHER
@@ -142,7 +146,16 @@ fn play_game(
                 if got.is_some() && (!quiet_only || kid_quiet) {
                     // last_score is stm-relative for the CHILD position: the
                     // exact label convention the trainer expects for its row.
-                    positions.push((board.to_fen(), state.last_score.clamp(-2000, 2000)));
+                    // The kid was never part of the played game, so it must
+                    // NOT inherit the game outcome (a hung-queen kid in a won
+                    // game would be labeled "winning"). Give it a
+                    // score-derived pseudo-result — white-relative, so the
+                    // trainer's 0.6*score + 0.4*result*stm_sign*600 target
+                    // stays ~= the kid's own search score.
+                    let kid_score = state.last_score.clamp(-2000, 2000);
+                    let pseudo = (board.side as f32) * (kid_score as f32 / 600.0);
+                    positions.push((board.to_fen(), kid_score,
+                                    Some(pseudo.clamp(-1.0, 1.0))));
                 }
                 board.unmake_move(km, undo);
             }
@@ -159,7 +172,10 @@ fn play_game(
         state.reps.push(board.key);
     }
 
-    positions.into_iter().map(|(f, s)| (f, s, result)).collect()
+    positions
+        .into_iter()
+        .map(|(f, s, r)| (f, s, r.unwrap_or(result as f32)))
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]

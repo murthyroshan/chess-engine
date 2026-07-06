@@ -30,16 +30,19 @@ fn parse_pos(args: &[String], idx: usize) -> (u32, Board) {
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    // --nnue <path> is honored in every mode (Python parity: uci_loop parses
-    // it too; silent on success, info string on failure).
+    // --nnue <path> is honored in every mode. A load failure is FATAL: a
+    // caller that asked for a net must never silently get the handcrafted
+    // eval (that poisons A/B results and mined training datasets).
     if let Some(i) = args.iter().position(|a| a == "--nnue") {
         if let Some(path) = args.get(i + 1).cloned() {
             if let Err(e) = yourfish::nnue::load_nnue(&path) {
-                println!("info string NNUE load failed: {e}");
+                eprintln!("fatal: NNUE load failed: {e}");
+                std::process::exit(2);
             }
             args.drain(i..=i + 1);
         } else {
-            args.remove(i);
+            eprintln!("fatal: --nnue requires a weights path");
+            std::process::exit(2);
         }
     }
     match args.first().map(String::as_str) {

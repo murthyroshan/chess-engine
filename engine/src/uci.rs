@@ -162,16 +162,12 @@ pub fn uci_loop() {
                 }
             }
             "go" => {
-                // Ignore go while a search is live (Python behavior); reap a
-                // finished thread so its handle doesn't leak.
-                if let Some(h) = &search_thread {
-                    if !h.is_finished() {
-                        continue;
-                    }
-                }
-                if let Some(h) = search_thread.take() {
-                    let _ = h.join();
-                }
+                // A prior search may still be live. Stop and join it rather
+                // than dropping this go (Python silently ignored it — a UCI
+                // contract violation that leaves the GUI waiting forever):
+                // the old thread prints its own bestmove on the way out, then
+                // this go runs, so every go gets an answer.
+                join_search(&mut search_thread, &stop);
                 stop.store(false, Ordering::Relaxed);
 
                 // Book probe first (mirrors Python's iterative_deepening probe).
