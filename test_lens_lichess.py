@@ -77,6 +77,211 @@ check("bad side_to_move raises",
 b = Board(); b.parse_fen(lens.grid_to_fen(START_GRID, cfg))
 check("lens FEN parses in engine", b.side == 1)
 
+# ---- Lens vision: synthetic screenshot -> locate -> calibrate -> classify ----
+print("-- lens vision pipeline (synthetic boards) --")
+try:
+    import numpy as np  # noqa: F401
+    from PIL import Image, ImageDraw
+    _VISION_DEPS = True
+except ImportError:
+    _VISION_DEPS = False
+    print("  SKIP: vision tests need numpy + Pillow")
+
+if _VISION_DEPS:
+    LIGHT, DARK = (240, 217, 181), (181, 136, 99)   # lichess default colours
+    WHITE_P, BLACK_P = (248, 248, 248), (40, 40, 40)
+    SQ = 40
+
+    def _draw_piece(d, x0, y0, glyph):
+        """Deterministic, distinct shape per piece type; brightness per side."""
+        fill = WHITE_P if glyph.isupper() else BLACK_P
+        line = BLACK_P if glyph.isupper() else WHITE_P
+        cx, cy, r = x0 + SQ // 2, y0 + SQ // 2, SQ // 3
+        t = glyph.lower()
+        if t == "p":
+            d.ellipse([cx - r // 2, cy - r // 2, cx + r // 2, cy + r // 2],
+                      fill=fill, outline=line)
+        elif t == "n":
+            d.polygon([(cx, cy - r), (cx + r, cy + r), (cx - r, cy + r)],
+                      fill=fill, outline=line)
+        elif t == "b":
+            d.polygon([(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)],
+                      fill=fill, outline=line)
+        elif t == "r":
+            d.rectangle([cx - r, cy - r, cx + r, cy + r], fill=fill, outline=line)
+        elif t == "q":
+            k = max(2, r // 3)  # proportional, like real (SVG-scaled) pieces
+            d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=fill, outline=line)
+            d.rectangle([cx - k, cy - k, cx + k, cy + k], fill=line)
+        else:  # k
+            k = max(2, r // 3)
+            d.rectangle([cx - r, cy - k, cx + r, cy + k], fill=fill, outline=line)
+            d.rectangle([cx - k, cy - r, cx + k, cy + r], fill=fill, outline=line)
+
+    def render_screenshot(placement, margin=60, flipped=False):
+        """Fake screenshot: a board somewhere on a grey 'page'."""
+        grid = []
+        for row in placement.split("/"):
+            cells = []
+            for ch in row:
+                cells.extend(["."] * int(ch) if ch.isdigit() else [ch])
+            grid.append(cells)
+        if flipped:
+            grid = [list(reversed(r)) for r in reversed(grid)]
+        size = SQ * 8
+        img = Image.new("RGB", (size + 2 * margin, size + margin + 30), (90, 95, 100))
+        d = ImageDraw.Draw(img)
+        for r in range(8):
+            for c in range(8):
+                x0, y0 = margin + c * SQ, margin + r * SQ
+                d.rectangle([x0, y0, x0 + SQ - 1, y0 + SQ - 1],
+                            fill=LIGHT if (r + c) % 2 == 0 else DARK)
+                if grid[r][c] != ".":
+                    _draw_piece(d, x0, y0, grid[r][c])
+        return img
+
+    START_PLACEMENT = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
+    cells = lens.locate_board(render_screenshot(START_PLACEMENT))
+    check("locate_board slices 8x8", len(cells) == 8 and all(len(r) == 8 for r in cells))
+    check("located cells are square-sized",
+          abs(cells[0][0].shape[0] - SQ) <= 2 and abs(cells[0][0].shape[1] - SQ) <= 2)
+
+    clf = lens.TemplateClassifier().fit_startpos(cells)
+    check("startpos classifies back to itself",
+          lens.grid_to_placement(lens.classify_cells(cells, clf)) == START_PLACEMENT)
+
+    KIWI = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R"
+    kiwi_cells = lens.locate_board(render_screenshot(KIWI))
+    check("kiwipete recovered exactly (pieces on both square colours)",
+          lens.grid_to_placement(lens.classify_cells(kiwi_cells, clf)) == KIWI)
+
+    flip_cells = lens.locate_board(render_screenshot(KIWI, flipped=True))
+    check("flipped capture recovered via flipped=True",
+          lens.grid_to_placement(lens.classify_cells(flip_cells, clf),
+                                 flipped=True) == KIWI)
+
+    empty_cells = lens.locate_board(render_screenshot("8/8/8/8/8/8/8/8"))
+    check("empty board -> all empty",
+          lens.grid_to_placement(lens.classify_cells(empty_cells, clf)) == "8/8/8/8/8/8/8/8")
+
+    tight = lens.locate_board(render_screenshot(KIWI, margin=0), assume_board=True)
+    check("assume_board=True skips detection on a tight crop",
+          lens.grid_to_placement(lens.classify_cells(tight, clf)) == KIWI)
+
+    import os as _os
+    import tempfile as _tempfile
+    _tmp = _os.path.join(_tempfile.gettempdir(), "lens_templates_test.npz")
+    clf.save(_tmp)
+    clf2 = lens.TemplateClassifier.load(_tmp)
+    check("classifier survives save/load round-trip",
+          lens.grid_to_placement(lens.classify_cells(kiwi_cells, clf2)) == KIWI)
+    _os.remove(_tmp)
+
+    check("uncalibrated classifier raises",
+          raises(lambda: lens.classify_cells(kiwi_cells, lens.TemplateClassifier())))
+    check("no board in a blank image raises",
+          raises(lambda: lens.locate_board(Image.new("RGB", (300, 300), (90, 95, 100)))))
+
+    # a captured FEN must parse in the engine end-to-end
+    _fen = lens.grid_to_fen(lens.classify_cells(kiwi_cells, clf),
+                            lens.LensConfig(castling="KQkq"))
+    _b = Board(); _b.parse_fen(_fen)
+    check("vision-built FEN parses in engine", _b.side == 1)
+
+    # ---- edge cases -------------------------------------------------------
+    print("-- lens vision edge cases --")
+
+    def render_screenshot2(placement, margin=60, flipped=False, sq=SQ,
+                           light=LIGHT, dark=DARK, highlight=None,
+                           coords=False, noise=0, seed=7):
+        """Renderer with the knobs real screenshots have: theme colours,
+        square size, last-move highlight overlay, coordinate labels, noise."""
+        grid = []
+        for row in placement.split("/"):
+            cells_ = []
+            for ch in row:
+                cells_.extend(["."] * int(ch) if ch.isdigit() else [ch])
+            grid.append(cells_)
+        if flipped:
+            grid = [list(reversed(r)) for r in reversed(grid)]
+        size = sq * 8
+        img = Image.new("RGB", (size + 2 * margin, size + margin + 30), (90, 95, 100))
+        d = ImageDraw.Draw(img)
+        global SQ
+        old_sq, SQ = SQ, sq   # _draw_piece reads the module-level SQ
+        try:
+            for r in range(8):
+                for c in range(8):
+                    x0, y0 = margin + c * sq, margin + r * sq
+                    fill = light if (r + c) % 2 == 0 else dark
+                    if highlight and (r, c) in highlight:  # lichess-style tint
+                        fill = tuple(int(0.6 * f + 0.4 * g)
+                                     for f, g in zip(fill, (205, 210, 106)))
+                    d.rectangle([x0, y0, x0 + sq - 1, y0 + sq - 1], fill=fill)
+                    if coords and (r == 7 or c == 0):  # in-square labels
+                        d.rectangle([x0 + sq - 7, y0 + sq - 9, x0 + sq - 3,
+                                     y0 + sq - 3], fill=(120, 90, 60))
+                    if grid[r][c] != ".":
+                        _draw_piece(d, x0, y0, grid[r][c])
+        finally:
+            SQ = old_sq
+        if noise:
+            a = np.asarray(img, dtype=np.int16)
+            rng = np.random.default_rng(seed)
+            a = np.clip(a + rng.integers(-noise, noise + 1, a.shape), 0, 255)
+            img = Image.fromarray(a.astype("uint8"))
+        return img
+
+    # pixel noise / anti-aliasing (splits flat colours across quantisation
+    # boundaries: 240±3 lands in two different //24 buckets)
+    noisy_clf = lens.TemplateClassifier().fit_startpos(
+        lens.locate_board(render_screenshot2(START_PLACEMENT, noise=3)))
+    check("noisy capture: kiwipete recovered",
+          lens.grid_to_placement(lens.classify_cells(
+              lens.locate_board(render_screenshot2(KIWI, noise=3, seed=11)),
+              noisy_clf)) == KIWI)
+
+    # a different theme (lichess blue) with its own calibration
+    BLUE_L, BLUE_D = (222, 227, 230), (140, 162, 173)
+    blue_clf = lens.TemplateClassifier().fit_startpos(
+        lens.locate_board(render_screenshot2(START_PLACEMENT, light=BLUE_L, dark=BLUE_D)))
+    check("blue theme: kiwipete recovered",
+          lens.grid_to_placement(lens.classify_cells(
+              lens.locate_board(render_screenshot2(KIWI, light=BLUE_L, dark=BLUE_D)),
+              blue_clf)) == KIWI)
+
+    # square size not a multiple of 8 (fractional cell slicing)
+    odd_clf = lens.TemplateClassifier().fit_startpos(
+        lens.locate_board(render_screenshot2(START_PLACEMENT, sq=37)))
+    check("37px squares: kiwipete recovered",
+          lens.grid_to_placement(lens.classify_cells(
+              lens.locate_board(render_screenshot2(KIWI, sq=37)), odd_clf)) == KIWI)
+
+    # cross-scale: calibrated at 40px, classify a 26px board
+    check("cross-scale (40px templates, 26px board): kiwipete recovered",
+          lens.grid_to_placement(lens.classify_cells(
+              lens.locate_board(render_screenshot2(KIWI, sq=26)), clf)) == KIWI)
+
+    # board flush against the capture edge (no margin to pad into)
+    check("board at image edge: kiwipete recovered",
+          lens.grid_to_placement(lens.classify_cells(
+              lens.locate_board(render_screenshot2(KIWI, margin=0)), clf)) == KIWI)
+
+    # last-move highlight tint on one occupied + one empty square
+    hi_cells = lens.locate_board(render_screenshot2(KIWI, highlight={(3, 3), (4, 4)}))
+    check("last-move highlight: kiwipete recovered",
+          lens.grid_to_placement(lens.classify_cells(hi_cells, clf)) == KIWI)
+
+    # in-square coordinate labels on the a-file / 1st rank
+    check("coordinate labels: kiwipete recovered",
+          lens.grid_to_placement(lens.classify_cells(
+              lens.locate_board(render_screenshot2(KIWI, coords=True)), clf)) == KIWI)
+
+    # calibrating on a flipped board must raise, not silently swap colours
+    flipped_start = lens.locate_board(render_screenshot2(START_PLACEMENT, flipped=True))
+    check("flipped calibration raises",
+          raises(lambda: lens.TemplateClassifier().fit_startpos(flipped_start)))
+
 # ---- Lichess: challenge acceptance ----
 print("-- lichess_bot.should_accept_challenge --")
 def challenge(variant="standard", rated=False, tc_type="clock", limit=300):
