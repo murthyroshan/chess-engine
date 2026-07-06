@@ -9,6 +9,16 @@
 //! exported from the trainer's .npy by nnue_export.py — no pickle parsing in
 //! Rust. Forward pass mirrors nnue_evaluate: stm-perspective-first concat,
 //! clipped-relu 0..127, two affine layers, ×600/127, stm→white-relative flip.
+//!
+//! QUANTIZED ACCUMULATOR (layer 1): W1/b1 are quantized to i32 at load.
+//! QA=4096 keeps the end-to-end error vs the trainer's float forward within
+//! 1cp (measured worst 1cp on the E6 net across probe FENs; QA=256 gave 3cp
+//! because layer 2's 512-wide fan-in amplifies per-weight rounding), while
+//! peak accumulator magnitude stays ~5 orders below i32 range. Integer
+//! add/sub commutes exactly, so the incremental accumulator now equals a
+//! full rebuild BIT-FOR-BIT — the ±1cp float-drift tolerance this replaced
+//! is retired, and the debug parity assert is exact. Layers 2..out stay f32
+//! (recomputed whole each eval; nothing accumulates, so nothing drifts).
 
 use crate::board::*;
 
@@ -16,6 +26,8 @@ pub const INPUT_SIZE: usize = 40960;
 pub const HIDDEN1: usize = 256;
 pub const HIDDEN2: usize = 32;
 pub const SCALE: f32 = 600.0 / 127.0;
+/// Layer-1 quantization scale: acc_int = round(acc_float * QA).
+pub const QA: f32 = 4096.0;
 
 pub const MAGIC: &[u8; 8] = b"YFNNUE1\n";
 
@@ -67,13 +79,13 @@ pub fn get_active_features(board: &Board, perspective: i8) -> Vec<usize> {
 }
 
 pub struct NnueWeights {
-    pub w1: Vec<f32>,   // [INPUT_SIZE * HIDDEN1], row-major by feature
-    pub b1: Vec<f32>,   // [HIDDEN1]
-    pub w2: Vec<f32>,   // [HIDDEN1*2 * HIDDEN2], row-major by input
+    pub w1q: Vec<i32>,  // [INPUT_SIZE * HIDDEN1] = round(W1 * QA), row-major
+                        // by feature (the float W1 is dropped after quantizing)
+    pub b1q: Vec<i32>,  // [HIDDEN1] = round(b1 * QA)
     pub w2t: Vec<f32>,  // W2 TRANSPOSED [HIDDEN2 * HIDDEN1*2]: each output
                         // neuron's weights contiguous -> vectorizable dots
                         // (profiling showed this layer, not accumulation,
-                        // dominated eval cost)
+                        // dominated eval cost; the float W2 is dropped too)
     pub b2: Vec<f32>,   // [HIDDEN2]
     pub wout: Vec<f32>, // [HIDDEN2]
     pub bout: f32,
@@ -119,6 +131,9 @@ impl NnueWeights {
         if off != data.len() {
             return Err(format!("{path}: {} trailing bytes", data.len() - off));
         }
+        // Quantize layer 1 once at load (float W1/b1 are not kept).
+        let w1q: Vec<i32> = w1.iter().map(|&x| (x * QA).round() as i32).collect();
+        let b1q: Vec<i32> = b1.iter().map(|&x| (x * QA).round() as i32).collect();
         // Transpose W2 once at load: w2t[j][i] = w2[i][j].
         let mut w2t = vec![0f32; HIDDEN1 * 2 * HIDDEN2];
         for i in 0..HIDDEN1 * 2 {
@@ -126,7 +141,7 @@ impl NnueWeights {
                 w2t[j * (HIDDEN1 * 2) + i] = w2[i * HIDDEN2 + j];
             }
         }
-        Ok(NnueWeights { w1, b1, w2, w2t, b2, wout, bout })
+        Ok(NnueWeights { w1q, b1q, w2t, b2, wout, bout })
     }
 }
 
@@ -150,15 +165,16 @@ fn dot_lanes(x: &[f32], w: &[f32]) -> f32 {
     ((s[0] + s[4]) + (s[1] + s[5])) + ((s[2] + s[6]) + (s[3] + s[7]))
 }
 
-/// Layers 2..out from prebuilt perspective accumulators. Hot path: clamps
-/// hoisted out of the matmul (was 16k redundant crelu calls per eval),
-/// transposed W2 for contiguous rows, laned dot for actual SIMD.
-fn forward_layers(first: &[f32], second: &[f32], w: &NnueWeights) -> f32 {
+/// Layers 2..out from prebuilt QUANTIZED perspective accumulators (dequant +
+/// clamp fused into the concat fill). Hot path: clamps hoisted out of the
+/// matmul (was 16k redundant crelu calls per eval), transposed W2 for
+/// contiguous rows, laned dot for actual SIMD.
+fn forward_layers(first: &[i32], second: &[i32], w: &NnueWeights) -> f32 {
     const N2: usize = HIDDEN1 * 2;
     let mut xc = [0f32; N2];
     for i in 0..HIDDEN1 {
-        xc[i] = crelu(first[i]);
-        xc[HIDDEN1 + i] = crelu(second[i]);
+        xc[i] = crelu(first[i] as f32 / QA);
+        xc[HIDDEN1 + i] = crelu(second[i] as f32 / QA);
     }
     let mut out = w.bout;
     for j in 0..HIDDEN2 {
@@ -170,18 +186,19 @@ fn forward_layers(first: &[f32], second: &[f32], w: &NnueWeights) -> f32 {
 }
 
 /// White-relative NNUE score (stateless full rebuild — the slow reference
-/// path used by batch eval and the debug parity assert).
+/// path used by batch eval and the debug parity assert). Same integer
+/// accumulator arithmetic as the incremental path, so the two are bit-equal.
 pub fn nnue_evaluate(board: &Board, w: &NnueWeights) -> i32 {
-    let mut white_acc = w.b1.clone();
-    let mut black_acc = w.b1.clone();
+    let mut white_acc: Vec<i32> = w.b1q.clone();
+    let mut black_acc: Vec<i32> = w.b1q.clone();
     for f in get_active_features(board, 1) {
-        let row = &w.w1[f * HIDDEN1..(f + 1) * HIDDEN1];
+        let row = &w.w1q[f * HIDDEN1..(f + 1) * HIDDEN1];
         for (a, x) in white_acc.iter_mut().zip(row) {
             *a += x;
         }
     }
     for f in get_active_features(board, -1) {
-        let row = &w.w1[f * HIDDEN1..(f + 1) * HIDDEN1];
+        let row = &w.w1q[f * HIDDEN1..(f + 1) * HIDDEN1];
         for (a, x) in black_acc.iter_mut().zip(row) {
             *a += x;
         }
@@ -203,8 +220,8 @@ pub fn nnue_evaluate(board: &Board, w: &NnueWeights) -> i32 {
 
 #[derive(Clone)]
 pub struct AccPair {
-    pub white: [f32; HIDDEN1],
-    pub black: [f32; HIDDEN1],
+    pub white: [i32; HIDDEN1],
+    pub black: [i32; HIDDEN1],
 }
 
 /// Slot-reusing stack: after warmup, a push is two 1KB memcpys + row deltas —
@@ -214,10 +231,10 @@ pub struct AccStack {
     top: usize,
 }
 
-fn refresh_side(board: &Board, w: &NnueWeights, perspective: i8, out: &mut [f32; HIDDEN1]) {
-    out.copy_from_slice(&w.b1);
+fn refresh_side(board: &Board, w: &NnueWeights, perspective: i8, out: &mut [i32; HIDDEN1]) {
+    out.copy_from_slice(&w.b1q);
     for f in get_active_features(board, perspective) {
-        let row = &w.w1[f * HIDDEN1..(f + 1) * HIDDEN1];
+        let row = &w.w1q[f * HIDDEN1..(f + 1) * HIDDEN1];
         for (a, x) in out.iter_mut().zip(row) {
             *a += x;
         }
@@ -234,16 +251,16 @@ fn feat_index(king64: usize, piece_sq_mb: usize, pt: usize, flip: bool) -> usize
 }
 
 #[inline(always)]
-fn add_row(acc: &mut [f32], w: &NnueWeights, idx: usize) {
-    let row = &w.w1[idx * HIDDEN1..(idx + 1) * HIDDEN1];
+fn add_row(acc: &mut [i32], w: &NnueWeights, idx: usize) {
+    let row = &w.w1q[idx * HIDDEN1..(idx + 1) * HIDDEN1];
     for (a, x) in acc.iter_mut().zip(row) {
         *a += x;
     }
 }
 
 #[inline(always)]
-fn sub_row(acc: &mut [f32], w: &NnueWeights, idx: usize) {
-    let row = &w.w1[idx * HIDDEN1..(idx + 1) * HIDDEN1];
+fn sub_row(acc: &mut [i32], w: &NnueWeights, idx: usize) {
+    let row = &w.w1q[idx * HIDDEN1..(idx + 1) * HIDDEN1];
     for (a, x) in acc.iter_mut().zip(row) {
         *a -= x;
     }
@@ -252,7 +269,7 @@ fn sub_row(acc: &mut [f32], w: &NnueWeights, idx: usize) {
 impl AccStack {
     /// Build the root accumulator pair from the current position.
     pub fn new_root(board: &Board, w: &NnueWeights) -> AccStack {
-        let mut pair = AccPair { white: [0.0; HIDDEN1], black: [0.0; HIDDEN1] };
+        let mut pair = AccPair { white: [0; HIDDEN1], black: [0; HIDDEN1] };
         refresh_side(board, w, 1, &mut pair.white);
         refresh_side(board, w, -1, &mut pair.black);
         AccStack { stack: vec![pair], top: 0 }
@@ -371,6 +388,85 @@ impl AccStack {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::movegen::legal_moves;
+
+    /// Deterministic synthetic net: only w1q/b1q matter for accumulator
+    /// exactness (layers 2..out are recomputed whole, never accumulated).
+    fn test_weights() -> NnueWeights {
+        let mut s: u64 = 0x5EED_CAFE;
+        let mut next = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 40) as i32 % 200) - 100 // small signed ints
+        };
+        NnueWeights {
+            w1q: (0..INPUT_SIZE * HIDDEN1).map(|_| next()).collect(),
+            b1q: (0..HIDDEN1).map(|_| next()).collect(),
+            w2t: vec![0.0; HIDDEN1 * 2 * HIDDEN2],
+            b2: vec![0.0; HIDDEN2],
+            wout: vec![0.0; HIDDEN2],
+            bout: 0.0,
+        }
+    }
+
+    fn assert_acc_exact(board: &Board, pair: &AccPair, w: &NnueWeights, ctx: &str) {
+        let mut fresh = AccPair { white: [0; HIDDEN1], black: [0; HIDDEN1] };
+        refresh_side(board, w, 1, &mut fresh.white);
+        refresh_side(board, w, -1, &mut fresh.black);
+        assert_eq!(pair.white[..], fresh.white[..], "white acc diverged {ctx}");
+        assert_eq!(pair.black[..], fresh.black[..], "black acc diverged {ctx}");
+    }
+
+    /// Every legal move (castles, ep, promotions, king captures) must push an
+    /// accumulator BIT-EQUAL to a from-scratch rebuild — integers can't drift.
+    #[test]
+    fn incremental_equals_rebuild_for_every_legal_move() {
+        let w = test_weights();
+        for fen in [
+            // kiwipete: castles both sides, heavy tactics
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
+            // en passant available
+            "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 2",
+            // promotions incl. capture-promotions, both colors
+            "1n2k3/P7/8/8/8/8/7p/4K1N1 w - - 0 1",
+            "1n2k3/P7/8/8/8/8/7p/4K1N1 b - - 0 1",
+        ] {
+            let mut b = Board::from_fen(fen).unwrap();
+            let mut stack = AccStack::new_root(&b, &w);
+            for m in legal_moves(&mut b) {
+                let u = b.make_move(m);
+                stack.push_update(&b, m, &w);
+                assert_acc_exact(&b, stack.top(), &w, &format!("after {} in {fen}", m.uci()));
+                stack.pop();
+                b.unmake_move(m, u);
+            }
+        }
+    }
+
+    /// A long played line (updates stack up, no pops) must stay exact too.
+    #[test]
+    fn incremental_stays_exact_down_a_long_line() {
+        let w = test_weights();
+        let mut b = Board::startpos();
+        let mut stack = AccStack::new_root(&b, &w);
+        let mut s: u64 = 7;
+        for ply in 0..60 {
+            let lm = legal_moves(&mut b);
+            if lm.is_empty() {
+                break;
+            }
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let m = lm[(s >> 33) as usize % lm.len()];
+            b.make_move(m);
+            stack.push_update(&b, m, &w);
+            assert_acc_exact(&b, stack.top(), &w, &format!("ply {ply} ({})", m.uci()));
+        }
+    }
+}
+
 /// (rook_from, rook_to) in mailbox coords for a king landing on `king_to`.
 fn rook_squares_for_castle(king_to: usize) -> (usize, usize) {
     use crate::board::sq;
@@ -425,18 +521,16 @@ pub fn nnue_eval_if_loaded(board: &Board, contempt: i32) -> Option<i32> {
 pub fn nnue_eval_from_acc(board: &Board, pair: &AccPair, contempt: i32) -> Option<i32> {
     NNUE.get().map(|w| {
         let mut score = nnue_evaluate_from_acc(board, pair, w);
-        // Float incremental updates drift by tiny amounts (add/sub chains do
-        // not cancel exactly); +/-1cp after rounding is expected and harmless.
-        // Anything larger means a real delta bug. Integer quantization (the
-        // planned upgrade) makes updates exact and retires this tolerance.
+        // Integer accumulator add/sub commutes exactly, so the incremental
+        // path must equal a full rebuild BIT-FOR-BIT. Any difference at all
+        // is a real delta bug (the old float path tolerated +/-1cp drift).
         #[cfg(debug_assertions)]
         {
             let reference = nnue_evaluate(board, w);
-            debug_assert!(
-                (score - reference).abs() <= 1,
-                "incremental accumulator diverged from full rebuild ({} vs {}) at {}",
+            debug_assert_eq!(
                 score,
                 reference,
+                "incremental accumulator diverged from full rebuild at {}",
                 board.to_fen()
             );
         }
