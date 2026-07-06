@@ -61,6 +61,30 @@ fn book_move(board: &mut Board) -> Option<String> {
     Some(legal[(z % legal.len() as u64) as usize].clone())
 }
 
+/// "e2e4" / "a7a8q" -> (from, to, promo) MoveKey; None if not move-shaped.
+/// Promotion colour comes from the destination rank (8 = white, 1 = black).
+fn parse_uci_movekey(s: &str) -> Option<crate::tt::MoveKey> {
+    use crate::board::{rank_of, square_from_name, EMPTY, WB, WN, WQ, WR};
+    if s.len() < 4 || s.len() > 5 {
+        return None;
+    }
+    let from = square_from_name(&s[0..2])? as u8;
+    let to = square_from_name(&s[2..4])? as u8;
+    let promo: i8 = if s.len() == 5 {
+        let base = match s.as_bytes()[4] {
+            b'n' => WN,
+            b'b' => WB,
+            b'r' => WR,
+            b'q' => WQ,
+            _ => return None,
+        };
+        if rank_of(to as usize) == 8 { base } else { -base }
+    } else {
+        EMPTY
+    };
+    Some((from, to, promo))
+}
+
 pub fn uci_loop() {
     let mut board = Board::startpos();
     let mut history: Vec<u64> = vec![board.key];
@@ -181,6 +205,7 @@ pub fn uci_loop() {
                 let (mut wtime, mut btime, mut winc, mut binc, mut movetime) =
                     (0i64, 0i64, 0i64, 0i64, 0i64);
                 let mut depth = 64i32;
+                let mut excluded: Vec<crate::tt::MoveKey> = Vec::new();
                 let mut i = 1;
                 while i < tokens.len() {
                     let val = tokens.get(i + 1).and_then(|s| s.parse::<i64>().ok());
@@ -191,6 +216,17 @@ pub fn uci_loop() {
                         "binc" => { binc = val.unwrap_or(0); i += 2; }
                         "movetime" => { movetime = val.unwrap_or(0); i += 2; }
                         "depth" => { depth = val.unwrap_or(64) as i32; i += 2; }
+                        // Extension for multi-PV drivers: root moves to skip
+                        // this search (the Python review re-searches with the
+                        // previous best moves listed here).
+                        "excludemoves" => {
+                            i += 1;
+                            while i < tokens.len() {
+                                let Some(mk) = parse_uci_movekey(tokens[i]) else { break };
+                                excluded.push(mk);
+                                i += 1;
+                            }
+                        }
                         _ => i += 1, // includes "infinite": no deadline
                     }
                 }
@@ -220,6 +256,7 @@ pub fn uci_loop() {
                     guard.contempt = contempt_now;
                     guard.report = true;
                     guard.reps = hist;
+                    guard.excluded = excluded; // empty unless this go excluded moves
                     let mv = iterative_deepening(&mut b, depth, &tm, &mut guard);
                     match mv {
                         Some(m) => send(&format!("bestmove {}", m.uci())),

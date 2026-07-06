@@ -64,6 +64,10 @@ pub struct SearchState {
     /// Incrementally-maintained NNUE accumulators along the search path
     /// (Some only while a net is loaded; rebuilt at each root).
     pub acc: Option<crate::nnue::AccStack>,
+    /// Root moves to skip this search (multi-PV via exclusion: the UCI
+    /// driver re-searches with previous best moves listed here). Set per
+    /// `go`; empty everywhere else.
+    pub excluded: Vec<MoveKey>,
 }
 
 #[inline(always)]
@@ -94,6 +98,7 @@ impl SearchState {
             reps: Vec::new(),
             report: false,
             acc: None,
+            excluded: Vec::new(),
         }
     }
 
@@ -433,6 +438,9 @@ pub fn iterative_deepening(
             let mut depth_best: Option<Move> = None;
             let mut score = -INF;
             for m in ordered {
+                if state.excluded.iter().any(|&mk| mk == move_key(&m)) {
+                    continue; // multi-PV exclusion (root only)
+                }
                 let u = board.make_move(m);
                 if is_in_check(board, side) {
                     board.unmake_move(m, u);
@@ -502,7 +510,12 @@ pub fn iterative_deepening(
     state.reps.truncate(reps_base);
     state.last_score = prev_score;
     if best_move.is_none() {
-        best_move = legal_moves(board).into_iter().next();
+        // Timeout before depth 1 finished: any legal move beats forfeiting —
+        // but never an excluded one (multi-PV pass N must not repeat pass N-1;
+        // all-excluded correctly yields None -> "bestmove 0000" -> no more lines).
+        best_move = legal_moves(board)
+            .into_iter()
+            .find(|m| !state.excluded.iter().any(|&mk| mk == move_key(m)));
     }
     best_move
 }
@@ -546,6 +559,27 @@ mod tests {
         let (mv, score) = best("7k/8/8/8/8/1q6/8/K7 b - - 0 1", 6);
         assert!(!mv.is_empty());
         assert!(score > 0, "side with the queen should be winning, got {score}");
+    }
+
+    #[test]
+    fn excluded_root_moves_are_skipped() {
+        // Multi-PV exclusion: pass 2 must return a DIFFERENT move than pass 1,
+        // and excluding every legal move must yield None (not a repeat).
+        let fen = "4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1"; // exd5 is clearly best
+        let mut b = Board::from_fen(fen).unwrap();
+        let mut st = SearchState::new(16);
+        let tm = TimeMan::infinite();
+        let first = search(&mut b, 3, &tm, &mut st).expect("a move");
+        assert_eq!(first.uci(), "e4d5");
+        st.excluded = vec![(first.from, first.to, first.promotion)];
+        let second = search(&mut b, 3, &tm, &mut st).expect("a second-line move");
+        assert_ne!(second.uci(), first.uci(), "excluded move came back");
+        st.excluded = crate::movegen::legal_moves(&mut b)
+            .iter()
+            .map(|m| (m.from, m.to, m.promotion))
+            .collect();
+        assert!(search(&mut b, 3, &tm, &mut st).is_none(),
+                "all-excluded must yield no move");
     }
 
     #[test]
