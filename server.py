@@ -1238,8 +1238,7 @@ def explore_move_route():
         legal   = all_legal_moves_map(_explore_board)
         try:
             # Quick eval — use a throwaway state so it never shares with live/analysis
-            ev = analyse_position(_explore_board, max_depth=8, time_limit=0.5,
-                                   state=SearchState())
+            ev = _analyse_multipv(_explore_board, 8, 0.5, SearchState(), lines=1)
             quick_eval = ev[0]["score"] if ev else 0
         except Exception:
             quick_eval = evaluate(_explore_board)
@@ -1318,9 +1317,9 @@ def analysis_best_move_route():
             return jsonify(_terminal_payload(board))
 
         try:
-            results = analyse_position(board, max_depth=INTERACTIVE_MAX_DEPTH,
-                                       time_limit=INTERACTIVE_TIME_LIMIT,
-                                       state=SearchState())
+            results = _analyse_multipv(board, INTERACTIVE_MAX_DEPTH,
+                                       INTERACTIVE_TIME_LIMIT,
+                                       SearchState(), lines=1)
         except Exception as e:  # noqa: BLE001
             return jsonify({"error": f"Search failed: {e}"}), 500
         if not results:
@@ -1510,13 +1509,166 @@ def _classify(played_is_best: bool, drop: float, before_wp: float, after_wp: flo
     return "Blunder"
 
 
+# ---------------------------------------------------------------------------
+# Analysis engine bridge (B1 "real engine" review): ground truth comes from
+# the RUST engine over UCI when its binary is built (+436 Elo over the
+# in-process Python engine), with a transparent fallback to Python
+# analyse_position. Multi-PV mirrors analyse_position's exclusion loop via
+# the engine's `go ... excludemoves` extension. YF_ANALYSIS_ENGINE=python
+# forces the old path; =rust fails loud if the binary is missing.
+# ---------------------------------------------------------------------------
+_ANALYSIS_ENGINE_MODE = os.environ.get("YF_ANALYSIS_ENGINE", "auto")
+_rust_analyst = None          # _UciAnalyst | None (untried) | False (unavailable)
+_rust_analyst_lock = threading.Lock()
+
+
+class _UciAnalyst:
+    """One persistent Rust engine process for all analysis (its TT stays warm
+    across positions). Callers serialise on _rust_analyst_lock — analysis
+    arrives from several threads (post-game worker, live precompute,
+    interactive endpoints) and UCI is a single conversation."""
+
+    def __init__(self, exe):
+        from ab_harness import UciEngine
+        self._eng = UciEngine(f'"{exe}"', name="analysis")
+        self._eng.new_game()
+
+    def analyse_fen(self, fen, movetime_ms, excluded=()):
+        """-> (bestmove_uci_or_None, stm_score_cp, [pv_uci, ...]), or None if
+        the engine process died. bestmove None means the engine answered
+        `bestmove 0000` (no legal move — mate/stalemate)."""
+        eng = self._eng
+        while not eng._q.empty():
+            try:
+                eng._q.get_nowait()
+            except Exception:  # noqa: BLE001
+                break
+        eng._send(f"position fen {fen}")
+        go = f"go movetime {int(movetime_ms)}"
+        if excluded:
+            go += " excludemoves " + " ".join(excluded)
+        eng._send(go)
+        score, pv = None, []
+        end = time.time() + movetime_ms / 1000.0 + 10.0
+        while time.time() < end:
+            try:
+                line = eng._q.get(timeout=0.25)
+            except queue.Empty:
+                if eng.proc.poll() is not None:
+                    return None
+                continue
+            if line.startswith("info ") and " score " in line:
+                toks = line.split()
+                try:
+                    si = toks.index("score")
+                    if toks[si + 1] == "cp":
+                        score = int(toks[si + 2])
+                    elif toks[si + 1] == "mate":
+                        m = int(toks[si + 2])
+                        plies = max(1, 2 * abs(m) - 1)
+                        score = (1000000 - plies) * (1 if m > 0 else -1)
+                    if "pv" in toks:
+                        pv = toks[toks.index("pv") + 1:]
+                except (ValueError, IndexError):
+                    pass
+            elif line.startswith("bestmove"):
+                parts = line.split()
+                mv = parts[1] if len(parts) > 1 and parts[1] != "0000" else None
+                return mv, score, pv
+        return None
+
+    def quit(self):
+        self._eng.quit()
+
+
+def _get_rust_analyst():
+    global _rust_analyst
+    if _ANALYSIS_ENGINE_MODE == "python" or _rust_analyst is False:
+        return None
+    if _rust_analyst is not None:
+        return _rust_analyst
+    with _rust_analyst_lock:
+        if _rust_analyst is None:
+            try:
+                from ab_harness import find_engine_exe
+                exe = os.environ.get("YF_ANALYSIS_EXE") or find_engine_exe()
+                if not exe:
+                    raise RuntimeError("Rust engine binary not built")
+                _rust_analyst = _UciAnalyst(exe)
+                print(f"[Analysis] ground truth: Rust engine ({exe})")
+            except Exception as e:  # noqa: BLE001
+                if _ANALYSIS_ENGINE_MODE == "rust":
+                    raise
+                print(f"[Analysis] Rust engine unavailable ({e}); "
+                      f"using in-process Python engine")
+                _rust_analyst = False
+                return None
+    return _rust_analyst or None
+
+
+def _analyse_multipv(board, max_depth, time_limit, state, lines=3):
+    """Drop-in for analyse_position — identical return shape
+    [{move, score (White POV), pv}] — searched by the Rust engine when
+    available. An engine crash heals itself (respawn on next call) and this
+    call falls back to the Python engine, so review never breaks."""
+    global _rust_analyst
+    analyst = _get_rust_analyst()
+    if analyst is None:
+        return analyse_position(board, max_depth=max_depth,
+                                time_limit=time_limit, state=state)
+    fen = board.to_fen()
+    stm_white = board.side == 1
+    per_pass_ms = max(60, int(time_limit * 1000 / max(1, lines)))
+    results, excluded = [], []
+    try:
+        with _rust_analyst_lock:
+            for _ in range(lines):
+                out = analyst.analyse_fen(fen, per_pass_ms, excluded)
+                if out is None:
+                    raise RuntimeError("analysis engine died mid-search")
+                mv_uci, score_stm, pv_ucis = out
+                # mv repeating despite exclusion = engine build without the
+                # excludemoves extension: keep line 1, skip the rest.
+                if mv_uci is None or mv_uci in excluded:
+                    break
+                pb = Board(); pb.parse_fen(fen)
+                mv = parse_human_move(mv_uci, pb)
+                if mv is None:
+                    break  # engine/referee disagree: trust the referee
+                pv_moves = []
+                pvb = Board(); pvb.parse_fen(fen)
+                for u in (pv_ucis or [mv_uci])[:8]:
+                    m = parse_human_move(u, pvb)
+                    if m is None:
+                        break
+                    pv_moves.append(m)
+                    make_move_v2(pvb, m)
+                if not pv_moves or str(pv_moves[0]) != mv_uci:
+                    pv_moves = [mv]
+                score = score_stm if score_stm is not None else 0
+                results.append({"move": mv,
+                                "score": score if stm_white else -score,
+                                "pv": pv_moves})
+                excluded.append(mv_uci)
+    except Exception as e:  # noqa: BLE001 - engine crash: heal + fall back
+        try:
+            if _rust_analyst not in (None, False):
+                _rust_analyst.quit()
+        except Exception:  # noqa: BLE001
+            pass
+        _rust_analyst = None
+        print(f"[Analysis] Rust engine error ({e}); Python fallback for this position")
+        return analyse_position(board, max_depth=max_depth,
+                                time_limit=time_limit, state=state)
+    return results
+
+
 def _analyze_one(fen: str, state) -> dict:
     """Deep-search a single position and return its score (White POV), best
     move (uci + san) and principal variation. Shared by the live pre-compute
     and the post-game worker so both produce identical, comparable results."""
     b = Board(); b.parse_fen(fen)
-    results = analyse_position(b, max_depth=ANALYSIS_MAX_DEPTH,
-                               time_limit=ANALYSIS_TIME_LIMIT, state=state)
+    results = _analyse_multipv(b, ANALYSIS_MAX_DEPTH, ANALYSIS_TIME_LIMIT, state)
     if results:
         best = results[0]
         best_uci = str(best["move"])
@@ -1971,6 +2123,116 @@ def import_fen_route():
     return jsonify({"status": "ok", "fen": b.to_fen(),
                     "board": board_to_grid(b),
                     "legal_moves": all_legal_moves_map(b), "state": state})
+
+
+# ---------------------------------------------------------------------------
+# Lens (Phase 9): read a chessboard from the user's screen. The server runs on
+# the user's own machine, so IT does the capture; the browser only drives it.
+# Calibration profile is shared with lens_cli.py (same file names).
+# ---------------------------------------------------------------------------
+_LENS_NPZ = os.path.join(_DIR, "lens_profile_default.npz")
+_LENS_META = os.path.join(_DIR, "lens_profile_default.json")
+_lens_clf = None  # cached classifier; replaced on calibrate
+
+
+def _lens_bbox():
+    try:
+        with open(_LENS_META, encoding="utf-8") as f:
+            bbox = json.load(f).get("bbox")
+        return [int(v) for v in bbox] if bbox else None
+    except Exception:  # noqa: BLE001 - missing/corrupt meta just means "unset"
+        return None
+
+
+def _lens_image(data):
+    """Image to scan: an uploaded screenshot (tests / saved captures) or the
+    live screen at the remembered/explicit bbox."""
+    import lens
+    img_b64 = (data or {}).get("image_b64")
+    if img_b64:
+        import base64
+        import io
+        from PIL import Image
+        return Image.open(io.BytesIO(base64.b64decode(img_b64)))
+    bbox = (data or {}).get("bbox") or _lens_bbox()
+    if not bbox:
+        raise ValueError("No capture region set — use 'Pick region' first.")
+    return lens.capture_region(bbox)
+
+
+@app.route("/api/lens/status", methods=["GET"])
+def lens_status_route():
+    return jsonify({"calibrated": os.path.exists(_LENS_NPZ), "bbox": _lens_bbox()})
+
+
+@app.route("/api/lens/pick", methods=["POST"])
+def lens_pick_route():
+    import subprocess
+    try:
+        p = subprocess.run(
+            [sys.executable, os.path.join(_DIR, "lens_cli.py"), "pick"],
+            capture_output=True, text=True, timeout=180, cwd=_DIR)
+    except subprocess.TimeoutExpired:
+        return jsonify({"error": "Region picker timed out."}), 408
+    if p.returncode != 0:
+        msg = (p.stderr or "").strip().splitlines()
+        return jsonify({"error": msg[-1] if msg else "Picker cancelled."}), 400
+    try:
+        bbox = json.loads(p.stdout.strip())["bbox"]
+    except Exception:  # noqa: BLE001
+        return jsonify({"error": "Picker returned nothing (cancelled?)."}), 400
+    with open(_LENS_META, "w", encoding="utf-8") as f:
+        json.dump({"bbox": bbox}, f)
+    return jsonify({"status": "ok", "bbox": bbox})
+
+
+@app.route("/api/lens/calibrate", methods=["POST"])
+def lens_calibrate_route():
+    global _lens_clf
+    import lens
+    data = request.get_json(silent=True) or {}
+    try:
+        cells = lens.locate_board(_lens_image(data))
+        clf = lens.TemplateClassifier().fit_startpos(cells)
+    except (ValueError, OSError, NotImplementedError) as e:
+        return jsonify({"error": str(e)}), 422
+    clf.save(_LENS_NPZ)
+    _lens_clf = clf
+    return jsonify({"status": "ok", "bbox": _lens_bbox()})
+
+
+@app.route("/api/lens/scan", methods=["POST"])
+def lens_scan_route():
+    global _lens_clf
+    import lens
+    data = request.get_json(silent=True) or {}
+    if _lens_clf is None:
+        if not os.path.exists(_LENS_NPZ):
+            return jsonify({"error": "Lens is not calibrated — show a starting "
+                                     "position in the region and calibrate first."}), 409
+        _lens_clf = lens.TemplateClassifier.load(_LENS_NPZ)
+    try:
+        cells = lens.locate_board(_lens_image(data))
+        grid = lens.classify_cells(cells, _lens_clf)
+        cfg = lens.LensConfig(
+            side_to_move=data.get("side") or "w",
+            flipped=bool(data.get("flipped")),
+            castling=(data.get("castling") or "-").strip() or "-",
+            en_passant=(data.get("ep") or "-").strip() or "-")
+        fen = lens.grid_to_fen(grid, cfg)
+    except (ValueError, OSError, NotImplementedError) as e:
+        return jsonify({"error": str(e)}), 422
+    placement = fen.split()[0]
+    if placement.count("K") != 1 or placement.count("k") != 1:
+        return jsonify({"error": "Recognition failed (didn't find exactly one "
+                                 "king per side) — recalibrate or re-pick the "
+                                 "region and try again."}), 422
+    try:
+        b = Board()
+        b.parse_fen(fen)
+    except Exception as e:  # noqa: BLE001
+        return jsonify({"error": f"Recognised grid isn't a valid position: {e}"}), 422
+    return jsonify({"status": "ok", "fen": fen})
 
 
 @app.route("/api/analysis_progress", methods=["GET"])

@@ -279,6 +279,28 @@ button:focus-visible,.tc-pill:focus-visible,.tab-btn:focus-visible,.ctrl-card:fo
 #draw-btns{display:flex;gap:8px}
 #draw-btns .m-btn{margin-bottom:0}
 
+/* ===== APP SIDEBAR (workspaces) ===== */
+#side-rail{position:fixed;left:0;top:56px;bottom:0;width:84px;background:rgba(12,12,13,.92);border-right:1px solid var(--border);display:flex;flex-direction:column;align-items:stretch;padding:14px 0;gap:4px;z-index:150;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+.rail-item{display:flex;flex-direction:column;align-items:center;gap:5px;padding:12px 4px;background:none;border:none;border-left:3px solid transparent;color:var(--text-secondary);cursor:pointer;font-family:inherit;transition:color .15s,background .15s}
+.rail-item .ri-ico{font-size:21px;line-height:1}
+.rail-item .ri-lbl{font-size:10px;font-weight:700;letter-spacing:.5px;text-transform:uppercase}
+.rail-item:hover{color:var(--text-primary);background:rgba(255,255,255,.04)}
+.rail-item.active{color:#fff;border-left-color:var(--accent-green);background:rgba(129,182,76,.10)}
+.rail-spacer{flex:1}
+#main{padding-left:120px}
+
+/* ===== LENS PANE ===== */
+#lens-head{display:flex;align-items:center;gap:8px;font-size:16px;font-weight:800;margin-bottom:4px}
+#lens-head .rev-star{color:var(--accent-green);font-size:18px}
+.lens-sub{font-size:12px;color:var(--text-secondary);margin:4px 0 12px;line-height:1.55}
+.lens-step{font-size:12px;color:var(--text-secondary);margin:14px 0 6px;line-height:1.5}
+.lens-step b{color:var(--text-primary)}
+#lens-bbox{font-size:11px;color:var(--text-muted);align-self:center;margin-left:8px}
+.lens-optrow{display:flex;gap:10px;align-items:center;margin:8px 0;flex-wrap:wrap}
+.lens-optrow label{font-size:12px;color:var(--text-secondary);display:flex;align-items:center;gap:6px}
+#lens-castling{width:76px;background:var(--bg-elevated);border:1px solid var(--border);border-radius:6px;color:var(--text-primary);padding:6px 8px;font-size:12px}
+#lens-fen{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:var(--text-primary);background:var(--bg-elevated);border:1px solid var(--border);border-radius:8px;padding:10px;word-break:break-all;margin:10px 0}
+
 /* ===== RESPONSIVE ===== */
 @media(max-width:900px){
   #main{flex-direction:column;padding:8px;align-items:center}
@@ -286,6 +308,10 @@ button:focus-visible,.tc-pill:focus-visible,.tab-btn:focus-visible,.ctrl-card:fo
   #right-col{width:100%;max-width:100%}
   #eval-bar-wrap{display:none}
   #board-canvas{width:100%!important;height:auto!important}
+  #side-rail{position:static;width:100%;height:auto;flex-direction:row;justify-content:center;padding:2px 0;border-right:none;border-bottom:1px solid var(--border)}
+  .rail-item{border-left:none;border-bottom:3px solid transparent;padding:8px 14px}
+  .rail-item.active{border-left:none;border-bottom-color:var(--accent-green)}
+  .rail-spacer{display:none}
 }
 </style>
 </head>
@@ -298,6 +324,14 @@ button:focus-visible,.tc-pill:focus-visible,.tab-btn:focus-visible,.ctrl-card:fo
     <span class="badge" id="depth-badge">Depth 5</span>
   </div>
 </nav>
+
+<aside id="side-rail">
+  <button class="rail-item active" id="rail-play" onclick="setWorkspace('play')" title="Play against the engine"><span class="ri-ico">&#9823;</span><span class="ri-lbl">Play</span></button>
+  <button class="rail-item" id="rail-review" onclick="setWorkspace('review')" title="Review a game or set up a position (PGN / PDF / FEN)"><span class="ri-ico">&#9733;</span><span class="ri-lbl">Review</span></button>
+  <button class="rail-item" id="rail-lens" onclick="setWorkspace('lens')" title="Read a board from your screen"><span class="ri-ico">&#128269;</span><span class="ri-lbl">Lens</span></button>
+  <div class="rail-spacer"></div>
+  <button class="rail-item" id="rail-settings" onclick="setWorkspace('play');switchTab('settings')" title="Settings"><span class="ri-ico">&#9881;</span><span class="ri-lbl">Settings</span></button>
+</aside>
 
 <div id="main">
   <div id="left-col">
@@ -344,6 +378,7 @@ button:focus-visible,.tc-pill:focus-visible,.tab-btn:focus-visible,.ctrl-card:fo
         <button class="tab-btn" onclick="switchTab('analysis')" id="tb-analysis">Analysis</button>
         <button class="tab-btn" onclick="switchTab('moves')" id="tb-moves">Moves</button>
         <button class="tab-btn" onclick="switchTab('settings')" id="tb-settings">Settings</button>
+        <button class="tab-btn" onclick="switchTab('lens')" id="tb-lens" style="display:none">Lens</button>
       </div>
 
       <!-- GAME TAB -->
@@ -502,6 +537,46 @@ button:focus-visible,.tc-pill:focus-visible,.tab-btn:focus-visible,.ctrl-card:fo
             <option value="5" selected>Depth 5</option>
             <option value="7">Depth 7</option>
           </select>
+        </div>
+      </div>
+
+      <!-- ===== LENS ===== -->
+      <div class="tab-pane" id="pane-lens">
+        <div id="lens-head"><span class="rev-star">&#128269;</span> YourFish Lens</div>
+        <div class="lens-sub">Read a chessboard from anywhere on <b>your screen</b> — lichess, YouTube, another app — and analyse it here. The engine runs on this machine, so it can see what you see.</div>
+
+        <div class="lens-step"><b>Step 1.</b> Pick the screen region holding the board (roughly is fine — it finds the board inside).</div>
+        <div class="ab-row">
+          <button class="m-btn sec" id="lens-pick" onclick="lensPick()">&#9635;&nbsp;Pick region</button>
+          <span id="lens-bbox">no region yet</span>
+        </div>
+
+        <div class="lens-step"><b>Step 2.</b> Show the <b>starting position</b> in that region once — calibration learns the board's theme.</div>
+        <button class="m-btn sec" id="lens-cal" onclick="lensCalibrate()">&#9878;&nbsp;Calibrate theme</button>
+
+        <div class="lens-step"><b>Step 3.</b> Any position later — set what a screenshot can't know, then scan.</div>
+        <div class="lens-optrow">
+          <button class="tc-pill sel" id="lens-side-w" onclick="lensSide('w')">White to move</button>
+          <button class="tc-pill" id="lens-side-b" onclick="lensSide('b')">Black to move</button>
+        </div>
+        <div class="lens-optrow">
+          <label><input type="checkbox" id="lens-flipped"> Shown from Black's side</label>
+          <label>Castling <input id="lens-castling" value="-" spellcheck="false" title="e.g. KQkq, or - for none"></label>
+        </div>
+        <div class="lens-optrow">
+          <label title="Board in another browser tab? Pick a delay and switch to it while the countdown runs — capture fires when it hits zero.">Capture
+            <select class="sett-sel" id="lens-delay">
+              <option value="0" selected>instantly</option>
+              <option value="3">after 3 s</option>
+              <option value="5">after 5 s</option>
+            </select>
+          </label>
+        </div>
+        <button class="m-btn prim" id="lens-scan" onclick="lensScan()">&#128269;&nbsp;Scan board</button>
+        <div id="lens-status" class="ab-status"></div>
+        <div id="lens-result" style="display:none">
+          <div id="lens-fen"></div>
+          <button class="m-btn prim" onclick="lensToAnalysis()">&#9812;&nbsp;Open in Analysis Board</button>
         </div>
       </div>
     </div>
@@ -980,7 +1055,7 @@ function applyState(st){
 /* ===== TABS ===== */
 function switchTab(name){
   curTab=name;
-  ['game','review','analysis','moves','settings'].forEach(function(t){
+  ['game','review','analysis','moves','settings','lens'].forEach(function(t){
     document.getElementById('pane-'+t).classList.toggle('active',t===name);
     document.getElementById('tb-'+t).classList.toggle('active',t===name);
   });
@@ -992,7 +1067,7 @@ function switchTab(name){
 }
 function switchTabQ(name){
   curTab=name;
-  ['game','review','analysis','moves','settings'].forEach(function(t){
+  ['game','review','analysis','moves','settings','lens'].forEach(function(t){
     document.getElementById('pane-'+t).classList.toggle('active',t===name);
     document.getElementById('tb-'+t).classList.toggle('active',t===name);
   });
@@ -2028,10 +2103,107 @@ function exitAnalysisBoard(){
   abStatus('');
 }
 
+/* ===== WORKSPACES (app sidebar) ===== */
+var WS_TABS={play:['game','moves','settings'],review:['review','analysis','moves'],lens:['lens']};
+var curWs='play';
+function setWorkspace(ws){
+  curWs=ws;
+  ['play','review','lens'].forEach(function(w){
+    var el=document.getElementById('rail-'+w);
+    if(el) el.classList.toggle('active',w===ws);
+  });
+  ['game','review','analysis','moves','settings','lens'].forEach(function(t){
+    var b=document.getElementById('tb-'+t);
+    if(b) b.style.display=(WS_TABS[ws].indexOf(t)>=0)?'':'none';
+  });
+  if(WS_TABS[ws].indexOf(curTab)<0) switchTab(WS_TABS[ws][0]);
+  if(ws==='lens') lensRefreshStatus();
+}
+
+/* ===== LENS (screen-capture analysis) ===== */
+var lensFen=null,lensSideVal='w',lensBusy=false;
+function lensSide(s){
+  lensSideVal=s;
+  document.getElementById('lens-side-w').classList.toggle('sel',s==='w');
+  document.getElementById('lens-side-b').classList.toggle('sel',s==='b');
+}
+function lensStatus(msg,ok){
+  var el=document.getElementById('lens-status');
+  el.textContent=msg||'';
+  el.style.color=ok?'var(--accent-green)':'';
+}
+async function lensRefreshStatus(){
+  try{
+    var r=await api('/api/lens/status','GET');
+    document.getElementById('lens-bbox').textContent=r.bbox?('region '+r.bbox.join(', ')):'no region yet';
+    lensStatus(r.calibrated?'Calibrated — ready to scan.':'Not calibrated yet — do steps 1 and 2 once.',r.calibrated);
+  }catch(e){ lensStatus('Lens status unavailable: '+e); }
+}
+async function lensPick(){
+  if(lensBusy) return; lensBusy=true;
+  lensStatus('Drag a rectangle around the board on your screen (Esc cancels)…');
+  try{
+    var r=await api('/api/lens/pick','POST',{});
+    if(r&&r.bbox){
+      document.getElementById('lens-bbox').textContent='region '+r.bbox.join(', ');
+      lensStatus('Region saved. Now calibrate (step 2) if you haven’t.',true);
+    } else lensStatus((r&&r.error)||'Picker cancelled.');
+  }catch(e){ lensStatus('Picker failed: '+e); }
+  finally{ lensBusy=false; }
+}
+async function _lensCountdown(){
+  // Board hidden in another browser tab? The delay gives the user time to
+  // alt-tab to it before the server photographs the screen.
+  var d=parseInt(document.getElementById('lens-delay').value||'0',10);
+  for(var i=d;i>0;i--){
+    lensStatus('Capturing in '+i+'s — switch to the window/tab showing the board…');
+    await new Promise(function(res){ setTimeout(res,1000); });
+  }
+}
+async function lensCalibrate(){
+  if(lensBusy) return; lensBusy=true;
+  try{
+    await _lensCountdown();
+    lensStatus('Capturing… make sure the STARTING position is visible in the region.');
+    var r=await api('/api/lens/calibrate','POST',{});
+    if(r&&r.status==='ok') lensStatus('Theme calibrated — scan any position now.',true);
+    else lensStatus((r&&r.error)||'Calibration failed.');
+  }catch(e){ lensStatus('Calibration failed: '+e); }
+  finally{ lensBusy=false; }
+}
+async function lensScan(){
+  if(lensBusy) return; lensBusy=true;
+  document.getElementById('lens-result').style.display='none';
+  try{
+    await _lensCountdown();
+    lensStatus('Scanning…');
+    var r=await api('/api/lens/scan','POST',{
+      side:lensSideVal,
+      flipped:document.getElementById('lens-flipped').checked,
+      castling:(document.getElementById('lens-castling').value||'-')
+    });
+    if(r&&r.fen){
+      lensFen=r.fen;
+      document.getElementById('lens-fen').textContent=r.fen;
+      document.getElementById('lens-result').style.display='';
+      lensStatus('Position read.',true);
+    } else lensStatus((r&&r.error)||'Scan failed.');
+  }catch(e){ lensStatus('Scan failed: '+e); }
+  finally{ lensBusy=false; }
+}
+function lensToAnalysis(){
+  if(!lensFen) return;
+  setWorkspace('review');
+  switchTab('analysis');
+  document.getElementById('ab-fen').value=lensFen;
+  _setupFen(lensFen);
+}
+
 /* ===== INIT ===== */
 document.addEventListener('click',initAudio,{once:true});
 document.addEventListener('keydown',initAudio,{once:true});
 loadSett();
+setWorkspace('play');
 drawBoard();
 requestAnimationFrame(clockTick);
 pollState();

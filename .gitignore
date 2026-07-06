@@ -85,6 +85,9 @@ tools/
 stockfish*.exe
 *.nnue
 
+# Lens calibration profiles (user-machine artifacts)
+lens_profile_*
+
 # ── Rust engine build artifacts ───────────────
 # (Cargo.lock IS committed — binary crate convention)
 engine/target/
