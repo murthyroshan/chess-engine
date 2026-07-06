@@ -43,6 +43,9 @@ class BotConfig:
     move_overhead_ms: int = 200         # network/latency safety buffer
     min_movetime_ms: int = 50
     max_movetime_ms: int = 10000
+    # External UCI engine command (e.g. the Rust engine binary). None = use the
+    # in-process Python engine, byte-identical to the pre-M8 behaviour.
+    engine_cmd: Optional[str] = None
 
 
 def should_accept_challenge(challenge: dict, cfg: Optional[BotConfig] = None) -> bool:
@@ -133,6 +136,80 @@ def my_side(white_id: Optional[str], my_id: Optional[str]) -> str:
     if white_id is not None and my_id is not None and white_id == my_id:
         return "w"
     return "b"
+
+
+class UciEngineClient:
+    """Persistent UCI subprocess for one game (keeps the engine's TT warm).
+
+    Same pattern as ab_harness.UciEngine: line-buffered text pipes, a daemon
+    reader thread feeding a queue, uci/uciok + isready/readyok handshake.
+    Used when BotConfig.engine_cmd is set (e.g. the Rust engine binary);
+    the Python board remains the referee for turn/legality either way.
+    """
+
+    def __init__(self, cmd: str):
+        import queue
+        import shlex
+        import subprocess
+        import threading
+        self._proc = subprocess.Popen(
+            shlex.split(cmd, posix=False), text=True, bufsize=1,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL)
+        self._q: "queue.Queue[str]" = queue.Queue()
+
+        def _reader():
+            for line in self._proc.stdout:
+                self._q.put(line.rstrip("\n"))
+
+        threading.Thread(target=_reader, daemon=True).start()
+        self._send("uci")
+        self._wait_for("uciok", timeout=15.0)
+        self._send("isready")
+        self._wait_for("readyok", timeout=15.0)
+        self._send("ucinewgame")
+
+    def _send(self, line: str) -> None:
+        self._proc.stdin.write(line + "\n")
+        self._proc.stdin.flush()
+
+    def _wait_for(self, token: str, timeout: float) -> Optional[str]:
+        import queue
+        import time
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                line = self._q.get(timeout=max(0.05, deadline - time.time()))
+            except queue.Empty:
+                return None
+            if line.startswith(token):
+                return line
+        return None
+
+    def bestmove(self, start_fen: str, moves_str: str,
+                 movetime_ms: int) -> Optional[str]:
+        """position + go movetime -> the engine's UCI move (None on timeout)."""
+        pos = ("position startpos" if start_fen == STARTPOS_FEN
+               else f"position fen {start_fen}")
+        if moves_str.strip():
+            pos += " moves " + moves_str.strip()
+        self._send(pos)
+        self._send(f"go movetime {movetime_ms}")
+        line = self._wait_for("bestmove", timeout=movetime_ms / 1000.0 + 10.0)
+        if not line:
+            return None
+        parts = line.split()
+        return parts[1] if len(parts) > 1 and parts[1] != "0000" else None
+
+    def quit(self) -> None:
+        try:
+            self._send("quit")
+            self._proc.wait(timeout=5)
+        except Exception:
+            try:
+                self._proc.kill()
+            except Exception:
+                pass
 
 
 class LichessBot:
@@ -229,6 +306,18 @@ class LichessBot:
         from yourfish import SearchState, legal_moves
         sess = self._http()
         state = SearchState()
+        # One persistent external engine per game when configured (M8): its TT
+        # stays warm across our moves, exactly like the in-process SearchState.
+        client = None
+        if self.cfg.engine_cmd:
+            try:
+                client = UciEngineClient(self.cfg.engine_cmd)
+                self._log(f"game {game_id}: using external engine "
+                          f"{self.cfg.engine_cmd!r}")
+            except Exception as e:
+                self._log(f"game {game_id}: engine spawn failed ({e!r}); "
+                          f"falling back to in-process engine")
+                client = None
         url = f"{LICHESS_API}/api/bot/game/stream/{game_id}"
         white_id = None
         start_fen = STARTPOS_FEN
@@ -263,13 +352,23 @@ class LichessBot:
                     mt = clock_to_movetime(gs.get("wtime", 0), gs.get("btime", 0),
                                            gs.get("winc", 0), gs.get("binc", 0),
                                            side, self.cfg)
-                    uci = pick_move_uci(board, mt, self.cfg, state=state)
+                    if client is not None:
+                        uci = client.bestmove(start_fen, gs.get("moves", ""), mt)
+                        # Referee: never trust an external move blindly.
+                        if uci and not any(str(m) == uci for m in legal_moves(board)):
+                            self._log(f"game {game_id}: external engine gave "
+                                      f"illegal {uci!r}?! falling back in-process")
+                            uci = pick_move_uci(board, mt, self.cfg, state=state)
+                    else:
+                        uci = pick_move_uci(board, mt, self.cfg, state=state)
                     if uci:
                         self._log(f"game {game_id}: play {uci} ({mt}ms)")
                         self.send_move(game_id, uci)
         except Exception as e:  # network drop / malformed state: log & release the game
             self._log(f"game {game_id} stream error: {e!r}")
         finally:
+            if client is not None:
+                client.quit()
             self._discard_active(game_id)
 
     # -- concurrency bookkeeping (one worker per game) -----------------------
@@ -363,11 +462,16 @@ def main() -> None:
                         help="Challenge this player/bot on startup (bot-vs-bot fight), then play.")
     parser.add_argument("--clock", default="5+3", metavar="M+S",
                         help="Clock for --challenge as minutes+seconds (default 5+3).")
+    parser.add_argument("--engine", default=None, metavar="CMD",
+                        help="External UCI engine command (e.g. "
+                             "engine\\target\\release\\yourfish.exe). "
+                             "Default: the in-process Python engine.")
     args = parser.parse_args()
     if not args.token:
         parser.error("a token is required (--token or LICHESS_TOKEN)")
     cfg = BotConfig(accept_rated=args.rated,
-                    max_movetime_ms=args.max_move_ms, min_movetime_ms=args.min_move_ms)
+                    max_movetime_ms=args.max_move_ms, min_movetime_ms=args.min_move_ms,
+                    engine_cmd=args.engine)
     bot = LichessBot(args.token, cfg)
     if args.upgrade:
         bot.upgrade_account()

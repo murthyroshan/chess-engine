@@ -1,0 +1,5 @@
+# Build for THIS machine's CPU (enables SSE/AVX autovectorization of the
+# NNUE dot products). Binaries are machine-specific by design — this engine
+# runs only on the box that builds it.
+[build]
+rustflags = ["-C", "target-cpu=native"]

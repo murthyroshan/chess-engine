@@ -204,5 +204,34 @@ check("rejected move is logged (not raised)",
       any("rejected" in m for m in logged) and any("/move/e2e4" in u for u in s.posts))
 
 
+# ------------------------------------------- external engine (M8 bridge) ---
+print("-- play_game: external UCI engine (Rust) --")
+_RUST_EXE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "engine", "target", "release", "yourfish.exe")
+if os.path.exists(_RUST_EXE):
+    game = [
+        nd({"type": "gameFull", "id": "Gr", "white": {"id": "yfbot"}, "black": {"id": "opp"},
+            "initialFen": "startpos",
+            "state": {"type": "gameState", "moves": "", "wtime": 60000, "btime": 60000,
+                      "winc": 0, "binc": 0, "status": "started"}}),
+        nd({"type": "gameState", "moves": "", "status": "resign"}),
+    ]
+    s = FakeSession(account_id="yfbot", game_lines=game)
+    rust_cfg = lb.BotConfig(min_movetime_ms=50, max_movetime_ms=60, engine_cmd=_RUST_EXE)
+    bot = lb.LichessBot("tok", rust_cfg, session=s); silence(bot); bot.bot_id = "yfbot"
+    bot.play_game("Gr")
+    mp = move_posts(s)
+    check("external engine posted exactly one move", len(mp) == 1)
+    _uci = mp[0].split("/move/")[-1] if mp else ""
+    check("external engine move is well-formed UCI",
+          bool(re.match(r"^[a-h][1-8][a-h][1-8][qrbn]?$", _uci)))
+    _cl = lb.UciEngineClient(_RUST_EXE)   # spawn/handshake works standalone
+    check("engine handshake works standalone", _cl._proc.poll() is None)
+    _cl.quit()
+    check("engine subprocess exits on quit", _cl._proc.poll() is not None)
+else:
+    print("  SKIP: Rust engine not built (engine/target/release/yourfish.exe)")
+
+
 print(f"\n=== Results: {'all passed' if _fail == 0 else str(_fail) + ' FAILED'} ===")
 sys.exit(1 if _fail else 0)

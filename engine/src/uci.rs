@@ -1,0 +1,242 @@
+//! UCI protocol loop — port of yourfish.py 1191-1247 plus the planned extras:
+//! `info` lines per iteration (in search.rs), `setoption` for Hash/Contempt,
+//! `go infinite`, and a working `stop`. Time allocation matches Python
+//! exactly: movetime used directly, else (clock/30 + inc) − 50ms, floor 10ms.
+//!
+//! Threading model: the main thread owns stdin, the authoritative Board and
+//! the game-history keys; each `go` clones them into a search thread that
+//! locks the shared SearchState for the whole search (TT stays warm across
+//! moves; `ucinewgame` replaces it).
+
+use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::board::Board;
+use crate::movegen::legal_moves;
+use crate::search::{iterative_deepening, SearchState, TimeMan};
+
+fn send(s: &str) {
+    println!("{s}");
+    let _ = io::stdout().flush();
+}
+
+/// Tiny opening book (port of Python's OPENING_BOOK, yourfish.py 1039-1044),
+/// keyed by the FEN piece-placement field. Behind `OwnBook` (default FALSE) so
+/// A/B matches stay deterministic; the bot enables it for opening variety —
+/// a deterministic engine replays identical losses against the same opponent.
+const OPENING_BOOK: [(&str, &[&str]); 4] = [
+    ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR", &["e2e4", "d2d4", "g1f3", "c2c4"]),
+    ("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR", &["e7e5", "c7c5", "e7e6", "c7c6"]),
+    ("rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR", &["d7d5", "g8f6", "e7e6"]),
+    ("rnbqkbnr/pppppppp/8/8/8/5N2/PPPPPPPP/RNBQKB1R", &["d7d5", "g8f6", "c7c5"]),
+];
+
+/// A legal book move for the position, or None. Randomness comes from the
+/// system clock — fine for variety, and OwnBook=false keeps tests untouched.
+fn book_move(board: &mut Board) -> Option<String> {
+    let fen = board.to_fen();
+    let placement = fen.split_whitespace().next()?;
+    let (_, moves) = OPENING_BOOK.iter().find(|(k, _)| *k == placement)?;
+    let legal: Vec<String> = legal_moves(board)
+        .into_iter()
+        .map(|m| m.uci())
+        .filter(|u| moves.contains(&u.as_str()))
+        .collect();
+    if legal.is_empty() {
+        return None;
+    }
+    // Nanos alone correlate across similarly-timed process starts; scramble
+    // with the pid through a SplitMix64 finalizer for a genuinely varied pick.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut z = nanos ^ ((std::process::id() as u64) << 32);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    Some(legal[(z % legal.len() as u64) as usize].clone())
+}
+
+pub fn uci_loop() {
+    let mut board = Board::startpos();
+    let mut history: Vec<u64> = vec![board.key];
+    let mut hash_mb: usize = 64;
+    let mut contempt: i32 = crate::eval::DEFAULT_CONTEMPT;
+    let mut own_book = false;
+    let state = Arc::new(Mutex::new(SearchState::new(hash_mb)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut search_thread: Option<JoinHandle<()>> = None;
+
+    let join_search = |thread: &mut Option<JoinHandle<()>>, stop: &Arc<AtomicBool>| {
+        if let Some(h) = thread.take() {
+            stop.store(true, Ordering::Relaxed);
+            let _ = h.join();
+        }
+    };
+
+    let stdin = io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        match tokens[0] {
+            "uci" => {
+                send(&format!("id name {}", crate::NAME));
+                send("id author YourFish");
+                send("option name Hash type spin default 64 min 1 max 512");
+                send("option name Contempt type spin default 50 min 0 max 200");
+                send("option name OwnBook type check default false");
+                send("uciok");
+            }
+            "isready" => send("readyok"),
+            "ucinewgame" => {
+                join_search(&mut search_thread, &stop);
+                *state.lock().unwrap() = SearchState::new(hash_mb);
+            }
+            "setoption" => {
+                // setoption name <Name> value <N>
+                let name = tokens
+                    .iter()
+                    .position(|&t| t == "name")
+                    .and_then(|i| tokens.get(i + 1))
+                    .map(|s| s.to_ascii_lowercase());
+                let value: Option<i64> = tokens
+                    .iter()
+                    .position(|&t| t == "value")
+                    .and_then(|i| tokens.get(i + 1))
+                    .and_then(|s| s.parse().ok());
+                let raw_value = tokens
+                    .iter()
+                    .position(|&t| t == "value")
+                    .and_then(|i| tokens.get(i + 1))
+                    .map(|s| s.to_ascii_lowercase());
+                match (name.as_deref(), value) {
+                    (Some("hash"), Some(v)) => {
+                        hash_mb = (v.clamp(1, 512)) as usize;
+                        join_search(&mut search_thread, &stop);
+                        *state.lock().unwrap() = SearchState::new(hash_mb);
+                    }
+                    (Some("contempt"), Some(v)) => {
+                        contempt = v.clamp(0, 200) as i32;
+                    }
+                    (Some("ownbook"), _) => {
+                        own_book = raw_value.as_deref() == Some("true");
+                    }
+                    _ => {}
+                }
+            }
+            "position" => {
+                if tokens.len() < 2 {
+                    continue;
+                }
+                let mut mi = 1;
+                if tokens[1] == "startpos" {
+                    board = Board::startpos();
+                    mi = 2;
+                } else if tokens[1] == "fen" {
+                    let fen = tokens[2..tokens.len().min(8)].join(" ");
+                    match Board::from_fen(&fen) {
+                        Ok(b) => board = b,
+                        Err(e) => {
+                            send(&format!("info string bad fen: {e}"));
+                            continue;
+                        }
+                    }
+                    mi = 8;
+                }
+                history = vec![board.key];
+                if tokens.len() > mi && tokens[mi] == "moves" {
+                    for ms in &tokens[mi + 1..] {
+                        if let Some(m) = legal_moves(&mut board).into_iter().find(|m| m.uci() == *ms) {
+                            board.make_move(m);
+                            history.push(board.key);
+                        }
+                    }
+                }
+            }
+            "go" => {
+                // Ignore go while a search is live (Python behavior); reap a
+                // finished thread so its handle doesn't leak.
+                if let Some(h) = &search_thread {
+                    if !h.is_finished() {
+                        continue;
+                    }
+                }
+                if let Some(h) = search_thread.take() {
+                    let _ = h.join();
+                }
+                stop.store(false, Ordering::Relaxed);
+
+                // Book probe first (mirrors Python's iterative_deepening probe).
+                if own_book {
+                    if let Some(bm) = book_move(&mut board) {
+                        send(&format!("bestmove {bm}"));
+                        continue;
+                    }
+                }
+
+                let (mut wtime, mut btime, mut winc, mut binc, mut movetime) =
+                    (0i64, 0i64, 0i64, 0i64, 0i64);
+                let mut depth = 64i32;
+                let mut i = 1;
+                while i < tokens.len() {
+                    let val = tokens.get(i + 1).and_then(|s| s.parse::<i64>().ok());
+                    match tokens[i] {
+                        "wtime" => { wtime = val.unwrap_or(0); i += 2; }
+                        "btime" => { btime = val.unwrap_or(0); i += 2; }
+                        "winc" => { winc = val.unwrap_or(0); i += 2; }
+                        "binc" => { binc = val.unwrap_or(0); i += 2; }
+                        "movetime" => { movetime = val.unwrap_or(0); i += 2; }
+                        "depth" => { depth = val.unwrap_or(64) as i32; i += 2; }
+                        _ => i += 1, // includes "infinite": no deadline
+                    }
+                }
+                // Python's exact allocation: movetime direct, else clock/30+inc,
+                // then -50ms safety margin with a 10ms floor.
+                let tl_ms: Option<u64> = if movetime > 0 {
+                    Some(movetime as u64)
+                } else if board.side == 1 && wtime > 0 {
+                    Some((wtime as f64 / 30.0 + winc as f64) as u64)
+                } else if board.side == -1 && btime > 0 {
+                    Some((btime as f64 / 30.0 + binc as f64) as u64)
+                } else {
+                    None
+                };
+                let tl_ms = tl_ms.map(|ms| ms.saturating_sub(50).max(10));
+
+                let tm = TimeMan {
+                    deadline: tl_ms.map(|ms| Instant::now() + Duration::from_millis(ms)),
+                    stop: stop.clone(),
+                };
+                let mut b = board.clone();
+                let hist = history.clone();
+                let st = state.clone();
+                let contempt_now = contempt;
+                search_thread = Some(std::thread::spawn(move || {
+                    let mut guard = st.lock().unwrap();
+                    guard.contempt = contempt_now;
+                    guard.report = true;
+                    guard.reps = hist;
+                    let mv = iterative_deepening(&mut b, depth, &tm, &mut guard);
+                    match mv {
+                        Some(m) => send(&format!("bestmove {}", m.uci())),
+                        None => send("bestmove 0000"),
+                    }
+                }));
+            }
+            "stop" => join_search(&mut search_thread, &stop),
+            "quit" => {
+                join_search(&mut search_thread, &stop);
+                break;
+            }
+            _ => {} // unknown commands ignored per UCI convention
+        }
+    }
+}

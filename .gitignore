@@ -84,3 +84,9 @@ yourfish_base.py
 tools/
 stockfish*.exe
 *.nnue
+
+# ── Rust engine build artifacts ───────────────
+# (Cargo.lock IS committed — binary crate convention)
+engine/target/
+engine/target_dev/
+weights*.bin

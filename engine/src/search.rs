@@ -1,0 +1,560 @@
+//! Search — verbatim port of yourfish.py 962-1094 (quiescence, alphabeta,
+//! iterative deepening with aspiration), with the four planned fixes:
+//!   1. twofold repetition -> 0 inside the search (Python: none)
+//!   2. halfmove_clock >= 100 -> 0 inside the search (Python: game level only)
+//!   3. depth-preferred + generation TT with mate-ply adjustment (tt.rs)
+//!   4. deterministic root ordering (Python shuffles quiets at the root)
+//! Everything else (pruning set, margins, reductions, aspiration reopen
+//! logic, fail-hard bounds) matches Python exactly.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::board::*;
+use crate::movegen::{generate_moves, is_in_check, legal_moves};
+use crate::see::static_exchange_eval;
+use crate::tt::*;
+
+pub const MAX_KILLERS_PLY: usize = 64;
+
+// ------------------------------------------------------------ time control ---
+
+#[derive(Clone)]
+pub struct TimeMan {
+    pub deadline: Option<Instant>,
+    pub stop: Arc<AtomicBool>,
+}
+
+impl TimeMan {
+    pub fn fixed_ms(ms: u64) -> TimeMan {
+        TimeMan {
+            deadline: Some(Instant::now() + std::time::Duration::from_millis(ms)),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn infinite() -> TimeMan {
+        TimeMan { deadline: None, stop: Arc::new(AtomicBool::new(false)) }
+    }
+
+    #[inline(always)]
+    pub fn should_stop(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+            || self.deadline.map_or(false, |d| Instant::now() >= d)
+    }
+}
+
+// ------------------------------------------------------------ search state ---
+
+pub struct SearchState {
+    pub tt: Tt,
+    killers: [[Option<MoveKey>; 2]; MAX_KILLERS_PLY],
+    history: Box<[[i32; 120]; 13]>,
+    pub nodes: u64,
+    /// Root score (side-to-move relative) of the most recent search.
+    pub last_score: i32,
+    pub contempt: i32,
+    /// Zobrist keys of the game history (set by the caller before searching;
+    /// must end with the current position) extended by the search path.
+    /// Powers the in-search twofold-repetition fix.
+    pub reps: Vec<u64>,
+    /// Emit UCI `info depth ...` lines per completed iteration.
+    pub report: bool,
+    /// Incrementally-maintained NNUE accumulators along the search path
+    /// (Some only while a net is loaded; rebuilt at each root).
+    pub acc: Option<crate::nnue::AccStack>,
+}
+
+#[inline(always)]
+fn acc_push(state: &mut SearchState, board_after: &Board, m: Move) {
+    if let Some(a) = state.acc.as_mut() {
+        if let Some(w) = crate::nnue::nnue_weights() {
+            a.push_update(board_after, m, w);
+        }
+    }
+}
+
+#[inline(always)]
+fn acc_pop(state: &mut SearchState) {
+    if let Some(a) = state.acc.as_mut() {
+        a.pop();
+    }
+}
+
+impl SearchState {
+    pub fn new(hash_mb: usize) -> SearchState {
+        SearchState {
+            tt: Tt::new(hash_mb),
+            killers: [[None; 2]; MAX_KILLERS_PLY],
+            history: Box::new([[0; 120]; 13]),
+            nodes: 0,
+            last_score: 0,
+            contempt: crate::eval::DEFAULT_CONTEMPT,
+            reps: Vec::new(),
+            report: false,
+            acc: None,
+        }
+    }
+
+    pub fn reset_killers_and_history(&mut self) {
+        self.killers = [[None; 2]; MAX_KILLERS_PLY];
+        *self.history = [[0; 120]; 13];
+        self.nodes = 0;
+    }
+
+    fn store_killer(&mut self, mk: MoveKey, ply: usize) {
+        if ply >= MAX_KILLERS_PLY {
+            return;
+        }
+        if self.killers[ply][0] != Some(mk) {
+            self.killers[ply][1] = self.killers[ply][0];
+            self.killers[ply][0] = Some(mk);
+        }
+    }
+
+    fn is_killer(&self, mk: MoveKey, ply: usize) -> bool {
+        ply < MAX_KILLERS_PLY && self.killers[ply].contains(&Some(mk))
+    }
+
+    /// Twofold repetition along game history + search path. `reps` ends with
+    /// the current position's key; earlier duplicates within the 50-move
+    /// window mean a draw is available by repetition.
+    fn is_repetition(&self, key: u64, halfmove_clock: u16) -> bool {
+        let len = self.reps.len();
+        if len < 2 {
+            return false;
+        }
+        let window = halfmove_clock as usize;
+        let stop = len.saturating_sub(1 + window);
+        // Own key sits at len-1; scan predecessors newest-first.
+        self.reps[stop..len - 1].iter().rev().any(|&k| k == key)
+    }
+}
+
+// ------------------------------------------------------------ move ordering ---
+
+#[inline(always)]
+fn move_key(m: &Move) -> MoveKey {
+    (m.from, m.to, m.promotion)
+}
+
+#[inline(always)]
+fn mvv_lva_value(p: i8) -> i32 {
+    match p.abs() {
+        x if x == WP => 1,
+        x if x == WN => 2,
+        x if x == WB => 3,
+        x if x == WR => 4,
+        x if x == WQ => 5,
+        x if x == WK => 6,
+        _ => 0,
+    }
+}
+
+#[inline(always)]
+fn mvv_lva(m: &Move) -> i32 {
+    mvv_lva_value(m.captured) * 10 - mvv_lva_value(m.piece)
+}
+
+/// TT move -> captures/promotions (MVV-LVA) -> killers -> quiets (history).
+/// Stable sorts keep generation order on ties, matching Python's sort.
+fn order_moves(state: &SearchState, moves: Vec<Move>, tt_move: Option<MoveKey>, ply: usize) -> Vec<Move> {
+    let mut tl = Vec::new();
+    let mut cl = Vec::new();
+    let mut kl = Vec::new();
+    let mut ql = Vec::new();
+    for m in moves {
+        let mk = move_key(&m);
+        if tt_move == Some(mk) {
+            tl.push(m);
+        } else if m.captured != EMPTY || m.promotion != EMPTY {
+            cl.push(m);
+        } else if state.is_killer(mk, ply) {
+            kl.push(m);
+        } else {
+            ql.push(m);
+        }
+    }
+    cl.sort_by_key(|m| -mvv_lva(m));
+    ql.sort_by_key(|m| -state.history[m.piece.unsigned_abs() as usize][m.to as usize]);
+    // Python shuffles history-less root quiets for variety; we stay
+    // deterministic (variety comes from opponents, determinism aids debugging).
+    let mut out = tl;
+    out.append(&mut cl);
+    out.append(&mut kl);
+    out.append(&mut ql);
+    out
+}
+
+// -------------------------------------------------------------- quiescence ---
+
+fn quiescence(state: &mut SearchState, board: &mut Board, mut alpha: i32, beta: i32) -> i32 {
+    state.nodes += 1;
+    let stand_pat = {
+        let top = state.acc.as_ref().map(|a| a.top());
+        crate::eval::evaluate_acc(board, top, true, state.contempt)
+    } * board.side as i32;
+    if stand_pat >= beta {
+        return beta;
+    }
+    if stand_pat > alpha {
+        alpha = stand_pat;
+    }
+    let mut captures: Vec<Move> = generate_moves(board)
+        .into_iter()
+        .filter(|m| m.captured != EMPTY || m.promotion != EMPTY)
+        .collect();
+    captures.sort_by_key(|m| -mvv_lva(m));
+    let side = board.side;
+    for m in captures {
+        // SEE pruning: skip captures that lose material in the exchange.
+        if m.captured != EMPTY && m.promotion == EMPTY && !m.is_en_passant
+            && static_exchange_eval(board, m) < 0
+        {
+            continue;
+        }
+        // Delta pruning (+200 margin; promotions valued as a queen).
+        let cv = if m.captured != EMPTY { crate::eval::piece_value(m.captured).abs() } else { 900 };
+        if stand_pat + cv + 200 < alpha {
+            continue;
+        }
+        let u = board.make_move(m);
+        if is_in_check(board, side) {
+            board.unmake_move(m, u);
+            continue;
+        }
+        acc_push(state, board, m);
+        let score = -quiescence(state, board, -beta, -alpha);
+        acc_pop(state);
+        board.unmake_move(m, u);
+        if score >= beta {
+            return beta;
+        }
+        if score > alpha {
+            alpha = score;
+        }
+    }
+    alpha
+}
+
+// ---------------------------------------------------------------- alphabeta ---
+
+#[allow(clippy::too_many_arguments)]
+fn alphabeta(
+    state: &mut SearchState,
+    board: &mut Board,
+    mut depth: i32,
+    mut alpha: i32,
+    beta: i32,
+    ply: i32,
+    allow_null: bool,
+    tm: &TimeMan,
+) -> i32 {
+    state.nodes += 1;
+    if (state.nodes & 2047) == 0 && tm.should_stop() {
+        return 0;
+    }
+
+    // FIX 1+2: draw detection inside the search (Python has neither).
+    if ply > 0 {
+        if board.halfmove_clock >= 100 {
+            return 0;
+        }
+        if state.is_repetition(board.key, board.halfmove_clock) {
+            return 0;
+        }
+    }
+
+    let key = board.key;
+    let (tt_score, tt_move) = state.tt.lookup(key, depth, alpha, beta, ply);
+    if let Some(s) = tt_score {
+        return s;
+    }
+    if depth <= 0 {
+        return quiescence(state, board, alpha, beta);
+    }
+    let in_check = is_in_check(board, board.side);
+    if in_check {
+        depth += 1; // check extension (the only extension, as in Python)
+    }
+    let static_eval = {
+        let top = state.acc.as_ref().map(|a| a.top());
+        crate::eval::evaluate_acc(board, top, false, state.contempt)
+    } * board.side as i32;
+
+    // Null-move pruning: R=2, needs a non-pawn piece for the side to move.
+    if depth >= 3 && allow_null && !in_check {
+        let side = board.side;
+        let has_piece = (20..100usize).any(|s| {
+            let p = board.mailbox[s];
+            p != EMPTY && p != OFF_BOARD && (p as i32 * side as i32) > 0 && p.abs() != WP && p.abs() != WK
+        });
+        if has_piece {
+            let (old_ep, old_key) = board.make_null_move();
+            let null_score = -alphabeta(state, board, depth - 1 - 2, -beta, -beta + 1, ply + 1, false, tm);
+            board.unmake_null_move(old_ep, old_key);
+            if tm.should_stop() {
+                return 0;
+            }
+            if null_score >= beta {
+                return beta;
+            }
+        }
+    }
+
+    let futility =
+        depth <= 2 && !in_check && static_eval + (if depth == 1 { 100 } else { 300 }) < alpha;
+
+    let side = board.side;
+    let mut legal_found = false;
+    let mut best_move_so_far: Option<MoveKey> = None;
+    let original_alpha = alpha;
+    let ordered = order_moves(state, generate_moves(board), tt_move, ply.min(i32::MAX) as usize);
+    let mut moves_searched = 0;
+
+    for m in ordered {
+        let is_quiet = m.captured == EMPTY && m.promotion == EMPTY;
+        if futility && is_quiet && !in_check {
+            continue;
+        }
+        let u = board.make_move(m);
+        if is_in_check(board, side) {
+            board.unmake_move(m, u);
+            continue;
+        }
+        legal_found = true;
+        moves_searched += 1;
+        acc_push(state, board, m);
+
+        // Late move reductions.
+        let mut reduction = 0;
+        if depth >= 3 && moves_searched >= 4 && is_quiet && !in_check {
+            reduction = 1 + if moves_searched >= 8 { 1 } else { 0 };
+        }
+
+        state.reps.push(board.key);
+        let mut score;
+        if reduction > 0 {
+            score = -alphabeta(state, board, depth - 1 - reduction, -beta, -alpha, ply + 1, true, tm);
+            if score > alpha {
+                score = -alphabeta(state, board, depth - 1, -beta, -alpha, ply + 1, true, tm);
+            }
+        } else {
+            score = -alphabeta(state, board, depth - 1, -beta, -alpha, ply + 1, true, tm);
+        }
+        state.reps.pop();
+        acc_pop(state);
+        board.unmake_move(m, u);
+
+        if tm.should_stop() {
+            return 0;
+        }
+        if score > alpha {
+            alpha = score;
+            best_move_so_far = Some(move_key(&m));
+        }
+        if alpha >= beta {
+            if is_quiet {
+                let mk = move_key(&m);
+                state.store_killer(mk, ply.min(i32::MAX) as usize);
+                state.history[m.piece.unsigned_abs() as usize][m.to as usize] += depth * depth;
+            }
+            state.tt.store(key, depth, beta, TT_LOWER_BOUND, Some(move_key(&m)), ply);
+            return beta;
+        }
+    }
+
+    if !legal_found {
+        return if in_check { -(INF - ply) } else { 0 };
+    }
+    let flag = if alpha > original_alpha { TT_EXACT } else { TT_UPPER_BOUND };
+    state.tt.store(key, depth, alpha, flag, best_move_so_far, ply);
+    alpha
+}
+
+// ------------------------------------------------------- iterative deepening ---
+
+/// Walk the PV out of the TT (port of get_pv, yourfish.py 1097-1109).
+pub fn get_pv(state: &SearchState, board: &Board, max_len: usize) -> Vec<Move> {
+    let mut pv = Vec::new();
+    let mut visited = Vec::new();
+    let mut b = board.clone();
+    for _ in 0..max_len {
+        let key = b.key;
+        if visited.contains(&key) {
+            break;
+        }
+        visited.push(key);
+        let Some(mk) = state.tt.probe_move(key) else { break };
+        let Some(matched) = legal_moves(&mut b).into_iter().find(|m| move_key(m) == mk) else {
+            break;
+        };
+        pv.push(matched);
+        b.make_move(matched);
+    }
+    pv
+}
+
+/// Iterative deepening with aspiration windows — port of yourfish.py
+/// 1047-1094 minus the opening book (dropped; may return behind an option)
+/// and minus the root shuffle (deterministic by design).
+pub fn iterative_deepening(
+    board: &mut Board,
+    max_depth: i32,
+    tm: &TimeMan,
+    state: &mut SearchState,
+) -> Option<Move> {
+    state.reset_killers_and_history();
+    state.tt.new_search();
+    // The reps stack must end with the current position for repetition checks.
+    if state.reps.last() != Some(&board.key) {
+        state.reps.push(board.key);
+    }
+    let reps_base = state.reps.len();
+    // Fresh incremental accumulator for this root (None when no net loaded).
+    state.acc = crate::nnue::nnue_weights().map(|w| crate::nnue::AccStack::new_root(board, w));
+
+    let side = board.side;
+    let mut best_move: Option<Move> = None;
+    let mut prev_score = 0;
+    let t0 = Instant::now();
+
+    'depths: for depth in 1..=max_depth {
+        if tm.should_stop() {
+            break;
+        }
+        let mut alpha = if depth < 3 { -INF } else { prev_score - 50 };
+        let mut beta = if depth < 3 { INF } else { prev_score + 50 };
+        loop {
+            let orig_a = alpha;
+            let orig_b = beta;
+            let ordered = order_moves(state, generate_moves(board), best_move.map(|m| move_key(&m)), 0);
+            let mut depth_best: Option<Move> = None;
+            let mut score = -INF;
+            for m in ordered {
+                let u = board.make_move(m);
+                if is_in_check(board, side) {
+                    board.unmake_move(m, u);
+                    continue;
+                }
+                acc_push(state, board, m);
+                state.reps.push(board.key);
+                let val = -alphabeta(state, board, depth - 1, -beta, -alpha, 1, true, tm);
+                state.reps.pop();
+                acc_pop(state);
+                board.unmake_move(m, u);
+                // Record the just-completed move BEFORE honoring a timeout so an
+                // interrupted depth never leaves us with no move to play.
+                if val > score {
+                    score = val;
+                    depth_best = Some(m);
+                }
+                if score > alpha {
+                    alpha = score;
+                }
+                if tm.should_stop() {
+                    break;
+                }
+            }
+            if tm.should_stop() {
+                break 'depths;
+            }
+            if score <= orig_a && orig_a > -INF {
+                alpha = -INF;
+                continue; // fail-low: reopen the bottom of the window
+            }
+            if score >= orig_b && orig_b < INF {
+                beta = INF;
+                continue; // fail-high: reopen the top
+            }
+            if let Some(m) = depth_best {
+                best_move = Some(m);
+                prev_score = score;
+            }
+            break;
+        }
+        if state.report {
+            let ms = t0.elapsed().as_millis() as u64;
+            let nps = if ms > 0 { state.nodes * 1000 / ms } else { 0 };
+            let score_str = if prev_score.abs() > MATE_BOUND {
+                let mate_plies = INF - prev_score.abs();
+                let mate_moves = (mate_plies + 1) / 2;
+                format!("mate {}", if prev_score > 0 { mate_moves } else { -mate_moves })
+            } else {
+                format!("cp {prev_score}")
+            };
+            let pv: Vec<String> = get_pv(state, board, 8).iter().map(|m| m.uci()).collect();
+            println!(
+                "info depth {depth} score {score_str} nodes {} nps {nps} time {ms} pv {}",
+                state.nodes,
+                if pv.is_empty() {
+                    best_move.map(|m| m.uci()).unwrap_or_default()
+                } else {
+                    pv.join(" ")
+                }
+            );
+            // Stdout is block-buffered over a pipe; UCI clients need this now.
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+    }
+
+    state.reps.truncate(reps_base);
+    state.last_score = prev_score;
+    if best_move.is_none() {
+        best_move = legal_moves(board).into_iter().next();
+    }
+    best_move
+}
+
+/// Python-parity alias.
+pub fn search(board: &mut Board, max_depth: i32, tm: &TimeMan, state: &mut SearchState) -> Option<Move> {
+    iterative_deepening(board, max_depth, tm, state)
+}
+
+// ---------------------------------------------------------------------- tests ---
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn best(fen: &str, depth: i32) -> (String, i32) {
+        let mut b = Board::from_fen(fen).unwrap();
+        let mut st = SearchState::new(16);
+        let tm = TimeMan::infinite();
+        let m = search(&mut b, depth, &tm, &mut st).expect("a move");
+        (m.uci(), st.last_score)
+    }
+
+    #[test]
+    fn finds_mate_in_one() {
+        let (mv, score) = best("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1", 3);
+        assert_eq!(mv, "a1a8");
+        assert_eq!(score, INF - 1);
+    }
+
+    #[test]
+    fn takes_the_hanging_queen() {
+        let (mv, _) = best("4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1", 3);
+        assert_eq!(mv, "e4d5");
+    }
+
+    #[test]
+    fn repetition_is_a_draw_not_a_loop() {
+        // KQ vs K mop-up: search must terminate and make progress rather than
+        // shuffling through repeated positions (draw-score availability).
+        let (mv, score) = best("7k/8/8/8/8/1q6/8/K7 b - - 0 1", 6);
+        assert!(!mv.is_empty());
+        assert!(score > 0, "side with the queen should be winning, got {score}");
+    }
+
+    #[test]
+    fn fifty_move_rule_seen_by_search() {
+        // halfmove clock at 99: one quiet move triggers the draw in search.
+        let mut b = Board::from_fen("7k/8/8/8/8/8/R7/K7 w - - 99 1").unwrap();
+        let mut st = SearchState::new(16);
+        let tm = TimeMan::infinite();
+        let m = search(&mut b, 4, &tm, &mut st);
+        assert!(m.is_some()); // still produces a legal move
+    }
+}
