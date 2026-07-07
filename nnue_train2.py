@@ -48,14 +48,18 @@ def sigmoid(x):
 
 def load_rows(path):
     fens, scores, results = [], [], []
-    with open(path, newline="", encoding="utf-8") as f:
+    # utf-8-sig: tolerate a BOM (files written by PowerShell/Excel).
+    with open(path, newline="", encoding="utf-8-sig") as f:
         for row in csv.reader(f):
             if len(row) < 3 or row[0].strip().lower() == "fen":
                 continue
             try:
-                fens.append(row[0]); scores.append(float(row[1])); results.append(float(row[2]))
+                # Parse BEFORE appending: a malformed row must skip the WHOLE
+                # row, not desync fens from scores (silent label corruption).
+                s = float(row[1]); r = float(row[2])
             except ValueError:
                 continue
+            fens.append(row[0]); scores.append(s); results.append(r)
     return fens, scores, results
 
 
@@ -67,7 +71,15 @@ def main():
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--weights", default="weights_e6.npy")
     ap.add_argument("--val-split", type=float, default=0.05)
+    # Chunked runs (GitHub Actions 6h job cap): resume from a checkpoint and
+    # stop cleanly on a wall-clock budget; the next run continues.
+    ap.add_argument("--init-weights", default=None,
+                    help="checkpoint .npy to resume from (default: fresh init)")
+    ap.add_argument("--max-minutes", type=float, default=0,
+                    help="stop after the epoch that crosses this wall-clock "
+                         "budget (0 = no limit)")
     args = ap.parse_args()
+    t_start = time.time()
 
     print(f"[Train2] Loading {args.data}...")
     fens, scores, results = load_rows(args.data)
@@ -103,6 +115,15 @@ def main():
     print(f"[Train2] train {len(train_idx)} / val {len(val_idx)}")
 
     weights = NNUEWeights(random_init=True)
+    if args.init_weights:
+        d = np.load(args.init_weights, allow_pickle=True).item()
+        weights.W1 = d["W1"].astype(np.float32)
+        weights.b1 = d["b1"].astype(np.float32)
+        weights.W2 = d["W2"].astype(np.float32)
+        weights.b2 = d["b2"].astype(np.float32)
+        weights.Wout = d["Wout"].astype(np.float32)
+        weights.bout = d["bout"].astype(np.float32)
+        print(f"[Train2] resumed from {args.init_weights}")
     opt = AdamOptimizer(args.lr)
     W1, b1 = weights.W1, weights.b1
     W2, b2 = weights.W2, weights.b2
@@ -186,6 +207,10 @@ def main():
         print(f"Epoch {epoch}/{args.epochs}  train_p={ep_loss/max(bc,1):.6f}  "
               f"val_p={val_p:.6f}  val_cpRMSE={val_cp:.0f}  ({time.time()-et0:.0f}s){marker}",
               flush=True)
+        if args.max_minutes and (time.time() - t_start) / 60.0 >= args.max_minutes:
+            print(f"[Train2] wall-clock budget hit after epoch {epoch} — "
+                  f"stopping cleanly (resume with --init-weights)", flush=True)
+            break
 
     if not best_saved:
         weights.save_weights(args.weights)

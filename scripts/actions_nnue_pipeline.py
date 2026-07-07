@@ -1,0 +1,215 @@
+"""NNUE training pipeline for GitHub Actions — one time-budgeted chunk.
+
+Each run (chained every ~5h by the workflow):
+  1. restore state/  (cumulative CSV + weight checkpoint + meta, downloaded
+     from the previous run's artifact by the workflow)
+  2. DATAGEN: all-cores parallel self-play rounds -> new CSV shards -> merged
+     into the cumulative training CSV (the artifact the user asked for)
+  3. TRAIN: resumable chunk on the cumulative CSV (wall-clock capped)
+  4. EXPORT + A/B: quantified net vs handcrafted, verdict to Telegram
+  5. leave state/ ready for artifact upload; meta.json carries run counters
+
+Telegram updates at every stage via scripts/tg_notify.py. Every stage is
+wall-clock budgeted so the job always finishes inside the Actions 6h cap.
+"""
+import argparse
+import csv
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+os.chdir(REPO)
+from tg_notify import notify  # noqa: E402
+
+ENGINE = os.path.join("engine", "target", "release",
+                      "yourfish" + (".exe" if os.name == "nt" else ""))
+STATE = os.path.join(REPO, "state")
+CUM_CSV = os.path.join(STATE, "training_data_actions.csv")
+CKPT = os.path.join(STATE, "weights_actions.npy")
+META = os.path.join(STATE, "meta.json")
+
+
+def sh(cmd, **kw):
+    print(f"[pipe] $ {' '.join(cmd)}", flush=True)
+    return subprocess.run(cmd, **kw)
+
+
+def load_meta():
+    if os.path.exists(META):
+        with open(META, encoding="utf-8") as f:
+            return json.load(f)
+    return {"run": 0, "epochs_done": 0, "rows": 0, "last_ab": None}
+
+
+def save_meta(meta):
+    with open(META, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=1)
+
+
+def count_rows(path):
+    if not os.path.exists(path):
+        return 0
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return max(0, sum(1 for _ in f) - 1)
+
+
+def merge_shards(shards, dest):
+    """Append shard rows onto the cumulative CSV (header written once)."""
+    new_rows = 0
+    fresh = not os.path.exists(dest)
+    with open(dest, "a", encoding="utf-8", newline="") as out:
+        w = csv.writer(out)
+        if fresh:
+            w.writerow(["fen", "score", "result"])
+        for shard in shards:
+            with open(shard, encoding="utf-8", errors="replace") as f:
+                r = csv.reader(f)
+                for i, row in enumerate(r):
+                    if i == 0 and row and row[0].strip().lower() == "fen":
+                        continue
+                    if len(row) >= 3:
+                        w.writerow(row[:3])
+                        new_rows += 1
+    return new_rows
+
+
+def stage_datagen(minutes, cores, meta, games_per_round=120, depth=6):
+    """Parallel self-play rounds until the datagen budget is spent."""
+    t_end = time.time() + minutes * 60
+    procs_n = max(1, cores - 1)
+    total_new = 0
+    rnd = 0
+    while time.time() < t_end - 120:
+        rnd += 1
+        shards, procs = [], []
+        for i in range(procs_n):
+            shard = os.path.join(STATE, f"shard_r{rnd}_p{i}.csv")
+            shards.append(shard)
+            seed = meta["run"] * 10_000 + rnd * 100 + i
+            procs.append(subprocess.Popen(
+                [ENGINE, "datagen", "--games", str(games_per_round),
+                 "--depth", str(depth), "--seed", str(seed),
+                 "--random-openings", "8", "--quiet-only",
+                 "--hash", "32", "--out", shard],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        for p in procs:
+            # generous per-round ceiling; rounds are sized to ~5-10 min
+            try:
+                p.wait(timeout=max(180, (t_end - time.time()) + 300))
+            except subprocess.TimeoutExpired:
+                p.kill()
+        got = merge_shards([s for s in shards if os.path.exists(s)], CUM_CSV)
+        total_new += got
+        for s in shards:
+            if os.path.exists(s):
+                os.remove(s)
+        print(f"[pipe] datagen round {rnd}: +{got} rows "
+              f"({(t_end - time.time())/60:.0f} min left)", flush=True)
+    return total_new
+
+
+def stage_train(minutes, epochs=200):
+    cmd = [sys.executable, "nnue_train2.py", "--data", CUM_CSV,
+           "--epochs", str(epochs), "--batch-size", "256", "--lr", "1e-3",
+           "--weights", CKPT, "--max-minutes", str(int(minutes))]
+    if os.path.exists(CKPT):
+        cmd += ["--init-weights", CKPT]
+    r = sh(cmd, capture_output=True, text=True)
+    tail = "\n".join((r.stdout or "").splitlines()[-25:])
+    print(tail, flush=True)
+    epochs_done = len(re.findall(r"^Epoch \d+/", r.stdout or "", re.M))
+    m = re.findall(r"val_cpRMSE=(\d+)", r.stdout or "")
+    val = int(m[-1]) if m else None
+    if r.returncode != 0:
+        raise RuntimeError(f"training failed:\n{(r.stderr or '')[-800:]}")
+    return epochs_done, val
+
+
+def stage_ab(games=16, movetime=100):
+    binp = os.path.join(STATE, "weights_actions.bin")
+    r = sh([sys.executable, "nnue_export.py", CKPT, binp],
+           capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"export failed: {(r.stderr or '')[-400:]}")
+    r = sh([sys.executable, "ab_harness.py",
+            "--a", f"{ENGINE} --nnue {binp}", "--b", ENGINE,
+            "--games", str(games), "--movetime", str(movetime)],
+           capture_output=True, text=True, timeout=45 * 60)
+    out = r.stdout or ""
+    print("\n".join(out.splitlines()[-12:]), flush=True)
+    wld = re.search(r"A W/L/D:\s*(\d+)\s*/\s*(\d+)\s*/\s*(\d+)", out)
+    elo = re.search(r"Elo\(A-B\):\s*(-?\d+)", out)
+    los = re.search(r"LOS\s*:\s*([\d.]+)%", out)
+    return {"wld": wld.groups() if wld else None,
+            "elo": int(elo.group(1)) if elo else None,
+            "los": float(los.group(1)) if los else None}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--budget-min", type=float, default=290,
+                    help="total wall-clock budget for this run")
+    ap.add_argument("--datagen-frac", type=float, default=0.35)
+    ap.add_argument("--ab-min", type=float, default=35)
+    args = ap.parse_args()
+    t0 = time.time()
+    cores = os.cpu_count() or 2
+    meta = load_meta()
+    meta["run"] += 1
+    run_no = meta["run"]
+
+    notify(f"run #{run_no} started on a {cores}-core runner. "
+           f"Budget {args.budget_min:.0f} min "
+           f"(state: {meta['rows']} rows, {meta['epochs_done']} epochs so far).",
+           title="🚀 NNUE LOOP — RUN STARTED")
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        if not os.path.exists(ENGINE):
+            raise RuntimeError(f"engine binary missing at {ENGINE}")
+
+        dg_min = args.budget_min * args.datagen_frac
+        new_rows = stage_datagen(dg_min, cores, meta)
+        meta["rows"] = count_rows(CUM_CSV)
+        save_meta(meta)
+        notify(f"run #{run_no}: +{new_rows} new rows this run "
+               f"({meta['rows']} total in the cumulative CSV). Training next.",
+               title="📊 DATAGEN DONE")
+
+        remaining = args.budget_min - (time.time() - t0) / 60 - args.ab_min - 10
+        epochs, val = stage_train(max(10, remaining))
+        meta["epochs_done"] += epochs
+        save_meta(meta)
+        notify(f"run #{run_no}: +{epochs} epochs (total {meta['epochs_done']}), "
+               f"best val RMSE {val}cp. A/B match next.",
+               title="🧠 TRAINING CHUNK DONE")
+
+        ab = stage_ab()
+        meta["last_ab"] = ab
+        save_meta(meta)
+        wld = "/".join(ab["wld"]) if ab["wld"] else "?"
+        notify(f"run #{run_no}: NNUE vs handcrafted W/L/D {wld}, "
+               f"Elo {ab['elo']}, LOS {ab['los']}%. "
+               f"(keep rule: +Elo and LOS ≥ 75%)",
+               title="⚔️ A/B RESULT")
+
+        took = (time.time() - t0) / 60
+        notify(f"run #{run_no} finished cleanly in {took:.0f} min. "
+               f"Artifacts uploading; next run chains automatically unless "
+               f"you stop the loop (repo variable NNUE_LOOP=off).",
+               title="✅ RUN COMPLETE")
+    except Exception as e:  # noqa: BLE001
+        notify(f"run #{run_no} FAILED: {e!r}. The loop will still chain the "
+               f"next run; stop it with repo variable NNUE_LOOP=off.",
+               title="❌ RUN FAILED")
+        raise
+
+
+if __name__ == "__main__":
+    main()

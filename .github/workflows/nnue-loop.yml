@@ -1,0 +1,142 @@
+# NNUE training loop — self-chaining 5h runs (inside the 6h Actions job cap).
+#
+# Lifecycle: manual start (Run workflow) -> build engine -> restore state from
+# the previous run's artifact -> datagen (all cores) -> resumable training
+# chunk -> A/B vs handcrafted -> upload state artifact -> dispatch the next
+# run. Telegram updates at every stage (secrets TELEGRAM_BOT_TOKEN/CHAT_ID).
+#
+# STOP CONTROL: set repo variable NNUE_LOOP to 'off' (Settings -> Secrets and
+# variables -> Actions -> Variables). The current run finishes its budget and
+# does NOT chain; Telegram confirms the stop. Cancelling a run also notifies.
+#
+# CHAINING TOKEN: the default GITHUB_TOKEN cannot start new workflow runs
+# (GitHub's anti-recursion rule), so chaining needs secret NNUE_LOOP_PAT — a
+# fine-grained PAT with Actions read/write on this repo only.
+#
+# Fair-use posture (checked 2026-07-07 against GitHub's Additional Product
+# Terms): this trains/tests THIS repository's own engine — permitted use.
+# One chained job at a time (concurrency group), no fan-out, honest naming.
+
+name: nnue-loop
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: nnue-loop
+  cancel-in-progress: false
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345          # hard safety under the 360-min platform cap
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Loop stop-switch check
+        id: gate
+        run: |
+          if [ "${{ vars.NNUE_LOOP }}" = "off" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Notify loop stopped
+        if: steps.gate.outputs.enabled == 'false'
+        run: |
+          pip -q install requests
+          python scripts/tg_notify.py --title "⏹ NNUE LOOP STOPPED" \
+            "Repo variable NNUE_LOOP is 'off' — this run exits without work and does not chain. Set it to 'on' and dispatch to resume."
+
+      - name: Set up Rust
+        if: steps.gate.outputs.enabled == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        if: steps.gate.outputs.enabled == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+
+      - name: Build engine (release)
+        if: steps.gate.outputs.enabled == 'true'
+        run: cargo build --release --manifest-path engine/Cargo.toml
+
+      - name: Set up Python
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python deps
+        if: steps.gate.outputs.enabled == 'true'
+        run: pip -q install numpy requests
+
+      - name: Restore state from previous run
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p state
+          last=$(gh run list --workflow nnue-loop.yml --status success \
+                 --limit 1 --json databaseId -q '.[0].databaseId' || true)
+          if [ -n "$last" ]; then
+            gh run download "$last" -n nnue-state -D state \
+              && echo "restored state from run $last" \
+              || echo "no artifact on run $last (first run?)"
+          else
+            echo "no previous successful run — fresh start"
+          fi
+
+      - name: Run pipeline (datagen -> train -> A/B)
+        if: steps.gate.outputs.enabled == 'true'
+        run: python scripts/actions_nnue_pipeline.py --budget-min 280
+
+      - name: Upload state artifact (cumulative CSV + checkpoint)
+        if: always() && steps.gate.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nnue-state
+          path: state/
+          retention-days: 4
+
+      - name: Upload training CSV (convenience copy)
+        if: always() && steps.gate.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: training-csv
+          path: state/training_data_actions.csv
+          retention-days: 4
+          if-no-files-found: ignore
+
+      - name: Chain next run
+        if: success() && steps.gate.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.NNUE_LOOP_PAT }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            python scripts/tg_notify.py --title "⚠️ LOOP NOT CHAINED" \
+              "Secret NNUE_LOOP_PAT is missing — this run finished but could not start the next one. Add the PAT and dispatch manually."
+            exit 0
+          fi
+          gh workflow run nnue-loop.yml -R "$GITHUB_REPOSITORY"
+          python scripts/tg_notify.py --title "🔁 NEXT RUN CHAINED" \
+            "The next 5h training run has been dispatched."
+
+      - name: Notify failure
+        if: failure()
+        run: |
+          pip -q install requests || true
+          python scripts/tg_notify.py --title "❌ WORKFLOW FAILED" \
+            "The nnue-loop run failed at the workflow level — the loop is HALTED (no auto-chain after failure, to protect your minutes). Check the run log, then dispatch again to resume." || true
+
+      - name: Notify cancelled
+        if: cancelled()
+        run: |
+          pip -q install requests || true
+          python scripts/tg_notify.py --title "⏹ RUN CANCELLED" \
+            "The nnue-loop run was cancelled (manually stopped?). The loop does not chain from a cancelled run." || true
