@@ -43,6 +43,10 @@ class BotConfig:
     move_overhead_ms: int = 200         # network/latency safety buffer
     min_movetime_ms: int = 50
     max_movetime_ms: int = 10000
+    # Concurrent games this machine can actually sustain. Two engines sharing
+    # a small laptop starve each other past the reply window and games are
+    # lost ON TIME (2026-07-07, game 23FCf5nx) — cap to 1 on weak hardware.
+    max_concurrent_games: int = 4
     # External UCI engine command (e.g. the Rust engine binary). None = use the
     # in-process Python engine, byte-identical to the pre-M8 behaviour.
     engine_cmd: Optional[str] = None
@@ -90,6 +94,20 @@ def clock_to_movetime(wtime_ms: int, btime_ms: int, winc_ms: int, binc_ms: int,
         raise ValueError("side must be 'w' or 'b'")
     remaining = max(0, wtime_ms if side == "w" else btime_ms)
     inc = max(0, winc_ms if side == "w" else binc_ms)
+    # PANIC TIERS — losing on time is the one unacceptable loss (2026-07-07:
+    # two games flagged in playable positions). Below these thresholds we
+    # trade depth for clock survival; with any increment the clock REBUILDS
+    # because every tier budgets under it.
+    if remaining <= 3_000:
+        # scramble: near-instant replies, survive on the increment
+        return max(cfg.min_movetime_ms, min(200, int(remaining / 5)))
+    if remaining <= 12_000:
+        # emergency: sub-second moves
+        return int(max(300, min(800, inc * 0.5 + 200)))
+    if remaining <= 30_000:
+        # conserve: pace under the increment, never dig into the reserve
+        return int(max(800, min(2000, inc * 0.8 + remaining / 60.0
+                                 - cfg.move_overhead_ms)))
     budget = remaining / 30.0 + 0.7 * inc
     budget -= cfg.move_overhead_ms
     # Never commit more than a fraction of what we have left.
@@ -154,6 +172,11 @@ class UciEngineClient:
     def __init__(self, cmd: str):
         from ab_harness import UciEngine
         self._eng = UciEngine(cmd, name="external")
+        # Online-play tuning: a single concurrent game leaves RAM for a big
+        # TT, and the book varies our openings (a deterministic engine
+        # replays identical losses against the same opponent).
+        self._eng._send("setoption name Hash value 256")
+        self._eng._send("setoption name OwnBook value true")
         self._eng.new_game()
 
     @property
@@ -165,8 +188,11 @@ class UciEngineClient:
         """position + go movetime -> the engine's UCI move (None on timeout).
         Raises if the engine process has died (caller falls back in-process)."""
         fen = None if start_fen == STARTPOS_FEN else start_fen
+        # Grace beyond movetime is CLOCK BURNED when the engine stalls (the
+        # in-process fallback still has to think after this returns None) —
+        # keep it tight; a healthy engine answers at ~movetime regardless.
         uci = self._eng.bestmove(moves_str.split(), movetime=movetime_ms,
-                                 timeout=movetime_ms / 1000.0 + 10.0,
+                                 timeout=movetime_ms / 1000.0 + 4.0,
                                  start_fen=fen)
         return uci if uci and uci != "0000" else None
 
@@ -244,6 +270,9 @@ class LichessBot:
                 "color": color, "variant": variant}
         r = self._http().post(f"{LICHESS_API}/api/challenge/{username}", data=data)
         ok = self._ok(r)
+        # Drivers need to tell "target is quota-capped" (400) from "WE are
+        # rate-limited" (429) — the latter demands a long back-off.
+        self.last_challenge_status = getattr(r, "status_code", 0)
         self._log(f"challenge -> {username} "
                   f"({clock_limit // 60}+{clock_increment}, {'rated' if rated else 'casual'}): "
                   + ("sent" if ok else f"FAILED {getattr(r,'status_code','?')} "
@@ -251,10 +280,28 @@ class LichessBot:
         return ok
 
     def send_move(self, game_id: str, uci: str) -> None:
-        r = self._http().post(f"{LICHESS_API}/api/bot/game/{game_id}/move/{uci}")
-        if not self._ok(r):
+        # One retry on TRANSIENT failures (network blip, 429, 5xx): a dropped
+        # POST silently becomes a time loss. Hard rejections (illegal/4xx)
+        # are not retried — the game state moved on.
+        import time as _time
+        for attempt in (1, 2):
+            try:
+                r = self._http().post(f"{LICHESS_API}/api/bot/game/{game_id}/move/{uci}")
+            except Exception as e:  # noqa: BLE001 - network layer
+                self._log(f"move {uci} POST failed ({e!r}), attempt {attempt}")
+                if attempt == 1:
+                    _time.sleep(1.0)
+                    continue
+                return
+            if self._ok(r):
+                return
+            code = getattr(r, "status_code", 0)
+            if attempt == 1 and (code == 429 or code >= 500):
+                _time.sleep(1.2)
+                continue
             self._log(f"move {uci} rejected in {game_id}: "
-                      f"{getattr(r,'status_code','?')} {str(getattr(r,'text',''))[:120]}")
+                      f"{code} {str(getattr(r,'text',''))[:120]}")
+            return
 
     def play_game(self, game_id: str) -> None:
         """Stream one game and answer with engine moves until it ends.
@@ -319,6 +366,7 @@ class LichessBot:
                     # move) degrades to the in-process engine instead of
                     # silently skipping the turn and flagging.
                     uci = None
+                    external_tried = client is not None
                     if client is not None:
                         try:
                             uci = client.bestmove(start_fen, gs.get("moves", ""), mt)
@@ -336,7 +384,11 @@ class LichessBot:
                             self._log(f"game {game_id}: external engine gave no "
                                       f"move; falling back in-process")
                     if uci is None:
-                        uci = pick_move_uci(board, mt, self.cfg, state=state)
+                        # Rescue think is CAPPED when the external engine already
+                        # burned its slot this move — the clock paid once; a fast
+                        # sane move now beats a deep one 8s later.
+                        rescue_mt = min(mt, 2000) if external_tried else mt
+                        uci = pick_move_uci(board, rescue_mt, self.cfg, state=state)
                     if uci:
                         self._log(f"game {game_id}: play {uci} ({mt}ms)")
                         self.send_move(game_id, uci)
@@ -400,7 +452,14 @@ class LichessBot:
                         etype = event.get("type")
                         if etype == "challenge":
                             ch = event["challenge"]
-                            if should_accept_challenge(ch, self.cfg):
+                            challenger = (ch.get("challenger") or {}).get("id")
+                            if challenger and challenger == self.bot_id:
+                                continue  # our own outgoing challenge echoing back
+                            if len(self._active) >= self.cfg.max_concurrent_games:
+                                self._log(f"declining {ch.get('id')}: busy "
+                                          f"({len(self._active)} active game(s))")
+                                self.decline_challenge(ch["id"])
+                            elif should_accept_challenge(ch, self.cfg):
                                 self.accept_challenge(ch["id"])
                             else:
                                 tc = ch.get("timeControl") or {}

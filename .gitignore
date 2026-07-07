@@ -88,6 +88,9 @@ stockfish*.exe
 # Lens calibration profiles (user-machine artifacts)
 lens_profile_*
 
+# Lichess bot token (never commit)
+lichess_token.txt
+
 # ── Rust engine build artifacts ───────────────
 # (Cargo.lock IS committed — binary crate convention)
 engine/target/

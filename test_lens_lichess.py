@@ -316,6 +316,15 @@ check("increment increases budget",
       lb.clock_to_movetime(60000, 60000, 5000, 5000, "w")
       > lb.clock_to_movetime(60000, 60000, 0, 0, "w"))
 check("bad side raises", raises(lambda: lb.clock_to_movetime(1, 1, 0, 0, "x")))
+# panic tiers: depth is sacrificed for clock survival (2026-07-07 flag-losses)
+check("panic <=3s: near-instant move",
+      lb.clock_to_movetime(2000, 60000, 3000, 3000, "w") <= 400)
+check("panic <=12s: sub-second move",
+      300 <= lb.clock_to_movetime(9000, 60000, 3000, 3000, "w") <= 800)
+check("conserve <=30s: paced under the increment",
+      lb.clock_to_movetime(25000, 60000, 3000, 3000, "w") <= 3000)
+check("conserve <=30s with no increment stays lean",
+      lb.clock_to_movetime(25000, 0, 0, 0, "w") <= 2000)
 
 # ---- Lichess: rebuild board from UCI stream ----
 print("-- lichess_bot.moves_to_board --")
