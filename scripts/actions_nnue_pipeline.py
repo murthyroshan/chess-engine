@@ -115,8 +115,30 @@ def stage_datagen(minutes, cores, meta, games_per_round=120, depth=6):
     return total_new
 
 
+TEACHER_TARGET_ROWS = 800_000
+
+
+def stage_teacher(minutes, meta):
+    """Stream-convert a fresh slice of the Lichess eval DB (Stockfish teacher)
+    onto the cumulative CSV. Collection is finite: once TEACHER_TARGET_ROWS
+    are banked, later runs skip straight to training."""
+    from lichess_eval_convert import convert
+    have = count_rows(CUM_CSV)
+    if have >= TEACHER_TARGET_ROWS:
+        print(f"[pipe] teacher data complete ({have} rows) - skipping collection",
+              flush=True)
+        return 0
+    skip = meta.get("teacher_lines", 0)
+    want = TEACHER_TARGET_ROWS - have
+    written, consumed = convert(CUM_CSV, max_rows=want, skip=skip,
+                                min_depth=20, append=True,
+                                max_seconds=minutes * 60)
+    meta["teacher_lines"] = skip + consumed
+    return written
+
+
 def stage_train(minutes, epochs=200):
-    cmd = [sys.executable, "nnue_train2.py", "--data", CUM_CSV,
+    cmd = [sys.executable, "nnue_train3.py", "--data", CUM_CSV,
            "--epochs", str(epochs), "--batch-size", "256", "--lr", "1e-3",
            "--weights", CKPT, "--max-minutes", str(int(minutes))]
     if os.path.exists(CKPT):
@@ -156,6 +178,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--budget-min", type=float, default=290,
                     help="total wall-clock budget for this run")
+    ap.add_argument("--source", choices=("lichess", "selfplay"),
+                    default="lichess",
+                    help="training data: Stockfish-teacher (lichess eval DB) "
+                         "or engine self-play")
     ap.add_argument("--datagen-frac", type=float, default=0.35)
     ap.add_argument("--ab-min", type=float, default=35)
     args = ap.parse_args()
@@ -175,12 +201,18 @@ def main():
             raise RuntimeError(f"engine binary missing at {ENGINE}")
 
         dg_min = args.budget_min * args.datagen_frac
-        new_rows = stage_datagen(dg_min, cores, meta)
+        if args.source == "lichess":
+            new_rows = stage_teacher(dg_min, meta)
+            src = "Stockfish-teacher rows (lichess eval DB, depth>=20, quiet)"
+        else:
+            new_rows = stage_datagen(dg_min, cores, meta)
+            src = "self-play rows"
         meta["rows"] = count_rows(CUM_CSV)
         save_meta(meta)
-        notify(f"run #{run_no}: +{new_rows} new rows this run "
-               f"({meta['rows']} total in the cumulative CSV). Training next.",
-               title="📊 DATAGEN DONE")
+        notify(f"run #{run_no}: +{new_rows} {src} "
+               f"({meta['rows']}/{TEACHER_TARGET_ROWS if args.source == 'lichess' else '∞'} "
+               f"in the cumulative CSV). Training next.",
+               title="📊 DATA STAGE DONE")
 
         remaining = args.budget_min - (time.time() - t0) / 60 - args.ab_min - 10
         epochs, val = stage_train(max(10, remaining))

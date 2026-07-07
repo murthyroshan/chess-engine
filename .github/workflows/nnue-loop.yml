@@ -74,7 +74,7 @@ jobs:
 
       - name: Install Python deps
         if: steps.gate.outputs.enabled == 'true'
-        run: pip -q install numpy requests
+        run: pip -q install numpy requests zstandard
 
       - name: Restore state from previous run
         if: steps.gate.outputs.enabled == 'true'
