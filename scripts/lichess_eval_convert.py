@@ -70,8 +70,8 @@ def convert_line(line, min_depth):
         # static evaluator nothing but noise. Measured: keeping them as
         # +/-2000 clamps stalled training at ~600cp val RMSE.
         return None
-    if abs(cp_white) > 1000:
-        return None  # hopeless positions add little; extreme labels distort
+    if abs(cp_white) > 2000:
+        return None  # beyond static-eval territory; extreme labels distort
     parts = fen.split()
     if len(parts) < 4:
         return None

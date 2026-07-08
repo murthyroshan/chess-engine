@@ -116,11 +116,34 @@ def stage_datagen(minutes, cores, meta, games_per_round=120, depth=6):
 
 
 TEACHER_TARGET_ROWS = 2_000_000
-# Bump when the conversion filters change incompatibly: v2 dropped mate rows
-# (21% of bank v1 was +/-2000 mate clamps -> training stalled at ~600cp RMSE)
-# and |cp| > 1000. A version bump wipes the banked CSV and the checkpoint so
-# training restarts clean on the new data.
-BANK_VERSION = 2
+GAME_TARGET_ROWS = 2_000_000
+# Bank history:
+#   v2 dropped mate rows (21% of v1 was +/-2000 mate clamps -> training
+#      stalled at ~600cp RMSE) and |cp| > 1000.
+#   v3 adds SF-labeled self-play rows: the analysis DB is a material-equal
+#      bubble (94% within 2 pawns, queen imbalance 0.15%) so the v2 net was
+#      material-blind and lost 0/16 even at fixed depth. Game trajectories
+#      + Stockfish labels supply the missing coverage. v2 lichess rows stay
+#      valid; only the checkpoint restarts.
+BANK_VERSION = 3
+
+
+def apply_bank_version(meta):
+    ver = meta.get("bank_ver", 1)
+    if ver == BANK_VERSION:
+        return
+    if ver < 2 and os.path.exists(CUM_CSV):
+        os.remove(CUM_CSV)  # v1 bank is mate-poisoned: only that one dies
+    if os.path.exists(CKPT):
+        os.remove(CKPT)
+    meta["epochs_done"] = 0
+    meta["bank_ver"] = BANK_VERSION
+    print(f"[pipe] bank version -> v{BANK_VERSION}: checkpoint reset "
+          f"(CSV kept from v2+)", flush=True)
+    notify(f"bank v{BANK_VERSION}: adding SF-labeled self-play rows "
+           f"(target {GAME_TARGET_ROWS}) to fix material-blind coverage; "
+           "lichess rows kept, checkpoint reset for fresh training.",
+           title="🧹 BANK v3")
 
 
 def stage_teacher(minutes, meta):
@@ -128,20 +151,7 @@ def stage_teacher(minutes, meta):
     onto the cumulative CSV. Collection is finite: once TEACHER_TARGET_ROWS
     are banked, later runs skip straight to training."""
     from lichess_eval_convert import convert
-    if meta.get("bank_ver", 1) != BANK_VERSION:
-        for stale in (CUM_CSV, CKPT):
-            if os.path.exists(stale):
-                os.remove(stale)
-        meta["epochs_done"] = 0
-        meta["bank_ver"] = BANK_VERSION
-        # keep meta["teacher_lines"]: continuing deeper into the archive
-        # yields fresh positions instead of re-reading the same prefix
-        print(f"[pipe] bank version -> v{BANK_VERSION}: wiped CSV + "
-              "checkpoint, training restarts clean", flush=True)
-        notify(f"conversion filters changed (v{BANK_VERSION}: no mate rows, "
-               f"|cp| <= 1000, target {TEACHER_TARGET_ROWS} rows). Old bank "
-               "and checkpoint wiped; collection and training restart clean.",
-               title="🧹 BANK RESET")
+    apply_bank_version(meta)
     have = count_rows(CUM_CSV)
     if have >= TEACHER_TARGET_ROWS:
         print(f"[pipe] teacher data complete ({have} rows) - skipping collection",
@@ -153,6 +163,29 @@ def stage_teacher(minutes, meta):
                                 min_depth=20, append=True,
                                 max_seconds=minutes * 60)
     meta["teacher_lines"] = skip + consumed
+    return written
+
+
+def stage_sf_datagen(minutes, meta):
+    """Append SF-labeled self-play rows (game-trajectory coverage) to the
+    cumulative CSV. Needs SF_EXE (the workflow downloads Stockfish)."""
+    apply_bank_version(meta)
+    have = meta.get("game_rows", 0)
+    if have >= GAME_TARGET_ROWS:
+        print(f"[pipe] game rows complete ({have}) - skipping", flush=True)
+        return 0
+    sf = os.environ.get("SF_EXE", "")
+    if not sf or not os.path.exists(sf):
+        print("[pipe] SF_EXE not set/found - skipping sf datagen", flush=True)
+        return 0
+    if minutes < 3:
+        return 0
+    from sf_label_datagen import generate
+    workers = max(2, (os.cpu_count() or 2) - 1)
+    written = generate(sf, CUM_CSV, max_rows=GAME_TARGET_ROWS - have,
+                       max_seconds=minutes * 60, sf_depth=12,
+                       workers=workers, append=True)
+    meta["game_rows"] = have + written
     return written
 
 
@@ -221,16 +254,21 @@ def main():
 
         dg_min = args.budget_min * args.datagen_frac
         if args.source == "lichess":
-            new_rows = stage_teacher(dg_min, meta)
-            src = "Stockfish-teacher rows (lichess eval DB, depth>=20, quiet)"
+            t_dg = time.time()
+            teach_rows = stage_teacher(dg_min, meta)
+            left = dg_min - (time.time() - t_dg) / 60
+            game_rows = stage_sf_datagen(left, meta)
+            new_rows = teach_rows + game_rows
+            src = (f"rows ({teach_rows} lichess-teacher + {game_rows} "
+                   f"SF-labeled self-play; game bank "
+                   f"{meta.get('game_rows', 0)}/{GAME_TARGET_ROWS})")
         else:
             new_rows = stage_datagen(dg_min, cores, meta)
             src = "self-play rows"
         meta["rows"] = count_rows(CUM_CSV)
         save_meta(meta)
         notify(f"run #{run_no}: +{new_rows} {src} "
-               f"({meta['rows']}/{TEACHER_TARGET_ROWS if args.source == 'lichess' else '∞'} "
-               f"in the cumulative CSV). Training next.",
+               f"({meta['rows']} total in the cumulative CSV). Training next.",
                title="📊 DATA STAGE DONE")
 
         remaining = args.budget_min - (time.time() - t0) / 60 - args.ab_min - 10
