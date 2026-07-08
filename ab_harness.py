@@ -73,7 +73,7 @@ def find_engine_exe():
 
 # Balanced opening lines (UCI) for game diversity. Each game starts from one of
 # these; colours are swapped every game so both engines play both sides of each.
-OPENINGS = [
+_BUILTIN_OPENINGS = [
     [],                                                   # 1. start position
     ["e2e4", "e7e5"],                                     # Open Game
     ["e2e4", "c7c5"],                                     # Sicilian
@@ -89,6 +89,30 @@ OPENINGS = [
     ["d2d4", "d7d5", "c2c4", "c7c6"],                     # Slav
     ["e2e4", "c7c5", "g1f3", "d7d6"],                     # Sicilian, ...d6
 ]
+
+
+def load_openings(path=None):
+    """Opening lines for match play.
+
+    With only the 14 built-ins, deterministic engines replay the same ~28
+    games and A/B confidence intervals silently overstate the sample. A
+    generated openings.txt next to this file (one space-separated UCI line
+    per opening, '#' comments) replaces them when present.
+    """
+    if path is None:
+        path = os.path.join(_HERE, "openings.txt")
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [ln.split() for ln in f
+                     if ln.strip() and not ln.lstrip().startswith("#")]
+        if len(lines) >= len(_BUILTIN_OPENINGS):
+            return lines
+    except OSError:
+        pass
+    return _BUILTIN_OPENINGS
+
+
+OPENINGS = load_openings()
 
 
 # ===========================================================================
