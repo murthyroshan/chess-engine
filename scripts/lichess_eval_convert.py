@@ -7,11 +7,13 @@ Stockfish) and converts to the trainer's `fen,score,result` format:
            so the trainer's 0.6*score + 0.4*result*stm*600 target stays ~= the
            teacher's evaluation (there is no game outcome for these positions)
 
-Filters (the E-series lessons):
+Filters (the E-series lessons + the bank-v1 lesson):
   - deepest eval only, and only if depth >= --min-depth (teacher quality)
   - QUIET only: skip positions in check and positions whose PV starts with a
     capture/promotion (search-resolved tactics poison a static evaluator)
-  - mates converted to clamped +/-2000
+  - NO mate rows and no |cp| > 1000: bank v1 kept mates as +/-2000 clamps
+    (21% of all rows!) and training plateaued at ~600cp val RMSE chasing
+    unlearnable search-only facts
 
 Streaming means a run that wants N rows downloads only the archive prefix
 that yields N rows — never the whole file. --skip resumes deeper into the
@@ -62,10 +64,14 @@ def convert_line(line, min_depth):
         return None
     if "cp" in pv:
         cp_white = int(pv["cp"])
-    elif "mate" in pv:
-        cp_white = 2000 if int(pv["mate"]) > 0 else -2000
     else:
+        # Mate scores (21% of the DB!) are search facts, not static-eval
+        # facts: a quiet-looking position that is mate-in-12 teaches a
+        # static evaluator nothing but noise. Measured: keeping them as
+        # +/-2000 clamps stalled training at ~600cp val RMSE.
         return None
+    if abs(cp_white) > 1000:
+        return None  # hopeless positions add little; extreme labels distort
     parts = fen.split()
     if len(parts) < 4:
         return None

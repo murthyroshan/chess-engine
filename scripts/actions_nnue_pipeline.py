@@ -115,7 +115,12 @@ def stage_datagen(minutes, cores, meta, games_per_round=120, depth=6):
     return total_new
 
 
-TEACHER_TARGET_ROWS = 800_000
+TEACHER_TARGET_ROWS = 2_000_000
+# Bump when the conversion filters change incompatibly: v2 dropped mate rows
+# (21% of bank v1 was +/-2000 mate clamps -> training stalled at ~600cp RMSE)
+# and |cp| > 1000. A version bump wipes the banked CSV and the checkpoint so
+# training restarts clean on the new data.
+BANK_VERSION = 2
 
 
 def stage_teacher(minutes, meta):
@@ -123,6 +128,20 @@ def stage_teacher(minutes, meta):
     onto the cumulative CSV. Collection is finite: once TEACHER_TARGET_ROWS
     are banked, later runs skip straight to training."""
     from lichess_eval_convert import convert
+    if meta.get("bank_ver", 1) != BANK_VERSION:
+        for stale in (CUM_CSV, CKPT):
+            if os.path.exists(stale):
+                os.remove(stale)
+        meta["epochs_done"] = 0
+        meta["bank_ver"] = BANK_VERSION
+        # keep meta["teacher_lines"]: continuing deeper into the archive
+        # yields fresh positions instead of re-reading the same prefix
+        print(f"[pipe] bank version -> v{BANK_VERSION}: wiped CSV + "
+              "checkpoint, training restarts clean", flush=True)
+        notify(f"conversion filters changed (v{BANK_VERSION}: no mate rows, "
+               f"|cp| <= 1000, target {TEACHER_TARGET_ROWS} rows). Old bank "
+               "and checkpoint wiped; collection and training restart clean.",
+               title="🧹 BANK RESET")
     have = count_rows(CUM_CSV)
     if have >= TEACHER_TARGET_ROWS:
         print(f"[pipe] teacher data complete ({have} rows) - skipping collection",
