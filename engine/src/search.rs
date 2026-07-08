@@ -440,12 +440,14 @@ pub fn iterative_deepening(
             return Some(only[0]);
         }
     }
-    // Easy-move detection: once the same best move has held across several
-    // deepenings and we are past a minimum depth, we are confident enough to
-    // move without spending the rest of the budget. Conservative gates keep
-    // this from cutting real thinking short.
-    const EASY_MIN_DEPTH: i32 = 8;
-    const EASY_STABLE_PLIES: i32 = 5;
+    // Easy-move detection: once the same best move has held across many
+    // deepenings and we are past a deep minimum, we are confident enough to
+    // move without spending the rest of the budget. Gates are deliberately
+    // conservative — a first (looser) cut regressed ~2% in self-play, so the
+    // move must now be the clear best from ~depth 4 through >=12 before we
+    // trust it. Below these thresholds the full budget is always used.
+    const EASY_MIN_DEPTH: i32 = 12;
+    const EASY_STABLE_PLIES: i32 = 8;
     let mut stable_plies = 0;
     let mut last_best_key: Option<MoveKey> = None;
 
