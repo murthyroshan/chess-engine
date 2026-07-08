@@ -8,6 +8,7 @@
 //! locks the shared SearchState for the whole search (TT stays warm across
 //! moves; `ucinewgame` replaces it).
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,16 +35,54 @@ const OPENING_BOOK: [(&str, &[&str]); 4] = [
     ("rnbqkbnr/pppppppp/8/8/8/5N2/PPPPPPPP/RNBQKB1R", &["d7d5", "g8f6", "c7c5"]),
 ];
 
-/// A legal book move for the position, or None. Randomness comes from the
-/// system clock — fine for variety, and OwnBook=false keeps tests untouched.
-fn book_move(board: &mut Board) -> Option<String> {
+/// Position key for the file book: the first four FEN fields (placement, side
+/// to move, castling, en passant) — the halfmove/fullmove counters never
+/// affect the best move, so dropping them lets transpositions share an entry.
+fn book_key(board: &mut Board) -> String {
     let fen = board.to_fen();
-    let placement = fen.split_whitespace().next()?;
-    let (_, moves) = OPENING_BOOK.iter().find(|(k, _)| *k == placement)?;
+    fen.split_whitespace().take(4).collect::<Vec<_>>().join(" ")
+}
+
+/// Load a file book: one entry per line, `<four-field-fen>|m1 m2 m3`.
+/// `#` comments and blank lines are ignored. Returns an empty map (silent
+/// fallback to the tiny built-in book) if no path is set or the file is
+/// missing/unreadable. Path from YOURFISH_BOOK, else `book.txt` in the cwd.
+fn load_book() -> HashMap<String, Vec<String>> {
+    let path = std::env::var("YOURFISH_BOOK").unwrap_or_else(|_| "book.txt".into());
+    let mut book = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(&path) else { return book };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, moves)) = line.split_once('|') {
+            let mvs: Vec<String> =
+                moves.split_whitespace().map(|s| s.to_string()).collect();
+            if !mvs.is_empty() {
+                book.insert(key.trim().to_string(), mvs);
+            }
+        }
+    }
+    book
+}
+
+/// A legal book move for the position, or None. Prefers the loaded file book
+/// (keyed by four-field FEN); falls back to the tiny built-in placement book
+/// only when no file book is present. Randomness comes from the system clock.
+fn book_move(board: &mut Board, file_book: &HashMap<String, Vec<String>>) -> Option<String> {
+    let moves: Vec<String> = if !file_book.is_empty() {
+        file_book.get(&book_key(board)).cloned()?
+    } else {
+        let fen = board.to_fen();
+        let placement = fen.split_whitespace().next()?;
+        let (_, m) = OPENING_BOOK.iter().find(|(k, _)| *k == placement)?;
+        m.iter().map(|s| s.to_string()).collect()
+    };
     let legal: Vec<String> = legal_moves(board)
         .into_iter()
         .map(|m| m.uci())
-        .filter(|u| moves.contains(&u.as_str()))
+        .filter(|u| moves.contains(u))
         .collect();
     if legal.is_empty() {
         return None;
@@ -91,6 +130,7 @@ pub fn uci_loop() {
     let mut hash_mb: usize = 64;
     let mut contempt: i32 = crate::eval::DEFAULT_CONTEMPT;
     let mut own_book = false;
+    let file_book = load_book();
     let state = Arc::new(Mutex::new(SearchState::new(hash_mb)));
     let stop = Arc::new(AtomicBool::new(false));
     let mut search_thread: Option<JoinHandle<()>> = None;
@@ -196,7 +236,7 @@ pub fn uci_loop() {
 
                 // Book probe first (mirrors Python's iterative_deepening probe).
                 if own_book {
-                    if let Some(bm) = book_move(&mut board) {
+                    if let Some(bm) = book_move(&mut board, &file_book) {
                         send(&format!("bestmove {bm}"));
                         continue;
                     }
@@ -271,5 +311,49 @@ pub fn uci_loop() {
             }
             _ => {} // unknown commands ignored per UCI convention
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn book_key_is_four_fen_fields() {
+        let mut b = Board::startpos();
+        assert_eq!(book_key(&mut b),
+                   "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -");
+    }
+
+    #[test]
+    fn file_book_move_is_played_and_legal() {
+        let mut b = Board::startpos();
+        let key = book_key(&mut b);
+        let mut book = HashMap::new();
+        // Only e2e4 is offered; the picker must return exactly that legal move.
+        book.insert(key, vec!["e2e4".to_string()]);
+        assert_eq!(book_move(&mut b, &book).as_deref(), Some("e2e4"));
+    }
+
+    #[test]
+    fn file_book_rejects_illegal_and_unknown_positions() {
+        let mut b = Board::startpos();
+        // Entry lists an illegal move -> no legal candidate -> None.
+        let mut bad = HashMap::new();
+        bad.insert(book_key(&mut b), vec!["e2e5".to_string()]);
+        assert_eq!(book_move(&mut b, &bad), None);
+        // Non-empty book without this position -> None (no builtin fallback).
+        let mut other = HashMap::new();
+        other.insert("some other key".to_string(), vec!["e2e4".to_string()]);
+        assert_eq!(book_move(&mut b, &other), None);
+    }
+
+    #[test]
+    fn empty_file_book_falls_back_to_builtin() {
+        let mut b = Board::startpos();
+        let empty = HashMap::new();
+        // Builtin book offers e4/d4/Nf3/c4 from the start position.
+        let mv = book_move(&mut b, &empty).expect("builtin book move");
+        assert!(["e2e4", "d2d4", "g1f3", "c2c4"].contains(&mv.as_str()));
     }
 }

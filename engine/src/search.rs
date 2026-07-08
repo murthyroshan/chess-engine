@@ -425,6 +425,30 @@ pub fn iterative_deepening(
     let mut prev_score = 0;
     let t0 = Instant::now();
 
+    // Time-management fast path. Only active when a deadline exists, so
+    // fixed-depth searches (bench, A/B, tests) stay byte-identical. With a
+    // single legal move there is nothing to decide — play it instantly instead
+    // of burning the whole movetime (forced recaptures, only-move-out-of-check).
+    if tm.deadline.is_some() {
+        let only: Vec<Move> = legal_moves(board)
+            .into_iter()
+            .filter(|m| !state.excluded.iter().any(|&mk| mk == move_key(m)))
+            .collect();
+        if only.len() == 1 {
+            state.reps.truncate(reps_base);
+            state.last_score = 0;
+            return Some(only[0]);
+        }
+    }
+    // Easy-move detection: once the same best move has held across several
+    // deepenings and we are past a minimum depth, we are confident enough to
+    // move without spending the rest of the budget. Conservative gates keep
+    // this from cutting real thinking short.
+    const EASY_MIN_DEPTH: i32 = 8;
+    const EASY_STABLE_PLIES: i32 = 5;
+    let mut stable_plies = 0;
+    let mut last_best_key: Option<MoveKey> = None;
+
     'depths: for depth in 1..=max_depth {
         if tm.should_stop() {
             break;
@@ -504,6 +528,21 @@ pub fn iterative_deepening(
             );
             // Stdout is block-buffered over a pipe; UCI clients need this now.
             let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+
+        // Easy-move early exit (deadline searches only; never on a decisive
+        // score, where an extra ply can find a faster mate or the refutation).
+        if tm.deadline.is_some() && prev_score.abs() <= MATE_BOUND {
+            let cur_key = best_move.map(|m| move_key(&m));
+            if cur_key.is_some() && cur_key == last_best_key {
+                stable_plies += 1;
+            } else {
+                stable_plies = 0;
+                last_best_key = cur_key;
+            }
+            if depth >= EASY_MIN_DEPTH && stable_plies >= EASY_STABLE_PLIES {
+                break;
+            }
         }
     }
 
@@ -590,5 +629,27 @@ mod tests {
         let tm = TimeMan::infinite();
         let m = search(&mut b, 4, &tm, &mut st);
         assert!(m.is_some()); // still produces a legal move
+    }
+
+    #[test]
+    fn single_legal_move_is_instant_under_a_deadline() {
+        // King in check with exactly one legal reply (Kxa1): a timed search
+        // must return it immediately without deepening. A far-future deadline
+        // proves the return path is the single-move fast path, not the clock.
+        let mut b = Board::from_fen("k7/8/8/8/8/8/8/rR5K w - - 0 1").unwrap();
+        let mut st = SearchState::new(16);
+        let tm = TimeMan::fixed_ms(60_000);
+        let t0 = Instant::now();
+        let m = search(&mut b, 64, &tm, &mut st).expect("the forced move");
+        assert_eq!(m.uci(), "b1a1");
+        assert!(t0.elapsed().as_millis() < 200, "single legal move should be instant");
+    }
+
+    #[test]
+    fn fixed_depth_ignores_the_easy_move_exit() {
+        // No deadline -> the easy-move/single-legal fast paths are inert, so
+        // fixed-depth results (bench, A/B, oracles) stay byte-identical.
+        let (mv, _) = best("4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1", 3);
+        assert_eq!(mv, "e4d5");
     }
 }
