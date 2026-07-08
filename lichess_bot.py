@@ -170,12 +170,15 @@ class UciEngineClient:
     """
 
     def __init__(self, cmd: str):
+        import os
         from ab_harness import UciEngine
         self._eng = UciEngine(cmd, name="external")
-        # Online-play tuning: a single concurrent game leaves RAM for a big
-        # TT, and the book varies our openings (a deterministic engine
-        # replays identical losses against the same opponent).
-        self._eng._send("setoption name Hash value 256")
+        # Online-play tuning: the book varies our openings (a deterministic
+        # engine replays identical losses against the same opponent). Hash
+        # is env-tunable: concurrent games on a small-RAM machine must not
+        # swap (a paged-out TT stalls the search and flags the clock).
+        hash_mb = int(os.environ.get("YOURFISH_HASH_MB", "256"))
+        self._eng._send(f"setoption name Hash value {hash_mb}")
         self._eng._send("setoption name OwnBook value true")
         self._eng.new_game()
 
