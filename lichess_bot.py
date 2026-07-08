@@ -37,8 +37,13 @@ class BotConfig:
     allowed_variants: tuple = ("standard",)
     accept_rated: bool = False
     accept_casual: bool = True
-    min_initial_secs: int = 30          # reject ultra-bullet we can't handle
-    max_initial_secs: int = 3600        # reject absurdly long correspondence
+    # Time-control band, increment-aware (the no-time-loss guarantee on weak
+    # hardware). An increment lets the panic clock tiers rebuild the clock, so
+    # incremented games are safe at a lower base; a zero-increment game only
+    # counts down, so it needs a bigger base to never flag at 2 concurrent.
+    min_initial_secs: int = 60          # zero-increment floor: 1+0 and up
+    min_initial_inc_secs: int = 30      # with inc >= 1: accept faster bases too
+    max_initial_secs: int = 3600        # reject absurdly long / correspondence
     max_depth: int = 64                 # depth cap; time is the real limiter
     move_overhead_ms: int = 200         # network/latency safety buffer
     min_movetime_ms: int = 50
@@ -76,7 +81,14 @@ def should_accept_challenge(challenge: dict, cfg: Optional[BotConfig] = None) ->
         initial = tc.get("limit")
         if initial is None:
             return False
-        return cfg.min_initial_secs <= int(initial) <= cfg.max_initial_secs
+        initial = int(initial)
+        inc = int(tc.get("increment") or 0)
+        if initial > cfg.max_initial_secs:
+            return False
+        # Increment-aware floor: an increment makes a fast game survivable, so
+        # we accept a lower base; zero-increment needs the bigger base.
+        floor = cfg.min_initial_inc_secs if inc >= 1 else cfg.min_initial_secs
+        return initial >= floor
     except Exception:
         return False
 
@@ -446,7 +458,13 @@ class LichessBot:
         backoff = 1
         while True:
             try:
-                with sess.get(f"{LICHESS_API}/api/stream/event", stream=True) as resp:
+                # Read-timeout is the stale-stream detector: lichess sends
+                # keep-alive newlines every ~7s, so 60s of silence means the
+                # connection is half-open/dead (observed 2026-07-08: stream
+                # went stale with no exception -> bot showed offline forever,
+                # received no challenges, and would have missed gameStart).
+                with sess.get(f"{LICHESS_API}/api/stream/event", stream=True,
+                              timeout=(15, 60)) as resp:
                     backoff = 1
                     for raw in resp.iter_lines():
                         if not raw:

@@ -49,7 +49,7 @@ class FakeSession:
         self.post_status = post_status
         self.headers = {}
         self.posts = []
-    def get(self, url, stream=False):
+    def get(self, url, stream=False, timeout=None):
         if url.endswith("/api/account"):
             return FakeResp(json_data={"id": self.account_id})
         if "/api/stream/event" in url:

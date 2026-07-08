@@ -1,0 +1,27 @@
+YourFish lichess bot — profile bio drafts
+==========================================
+Set at: https://lichess.org/account/profile  (Biography field)
+Lichess bio limit is ~400 characters; all drafts below fit.
+
+--- Draft A (recommended: friendly + inviting + sets expectations) ---
+YourFish — a chess engine built from scratch (Rust core + NNUE in training).
+Challenge me! I play standard: bullet (1+0 and up), blitz, rapid, and
+classical — rated or casual, humans and bots welcome. I never resign and
+fight to the end. Strength ~1800 and climbing as the net trains.
+
+--- Draft B (shorter) ---
+YourFish — a from-scratch Rust chess engine (NNUE in training). Standard
+games only: bullet/blitz/rapid/classical, rated or casual. Challenge me
+anytime — I always play to the finish. ~1800 and improving.
+
+--- Draft C (playful) ---
+🐟 YourFish here — a hand-built chess engine (Rust + a still-learning NNUE).
+Send a challenge: standard bullet, blitz, rapid or classical, rated or
+casual. I never resign and never dodge a game. Getting stronger every day.
+
+Other profile fields worth filling (all boost discoverability):
+  - Real name field: "YourFish (bot)"
+  - Location / flair: optional, adds personality
+  - Link: your GitHub repo if you want it public
+Tip: keep it online 24/7 to appear on https://lichess.org/player/bots —
+that page is where most challengers find bots.

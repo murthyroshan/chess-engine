@@ -284,10 +284,10 @@ if _VISION_DEPS:
 
 # ---- Lichess: challenge acceptance ----
 print("-- lichess_bot.should_accept_challenge --")
-def challenge(variant="standard", rated=False, tc_type="clock", limit=300):
+def challenge(variant="standard", rated=False, tc_type="clock", limit=300, inc=0):
     c = {"variant": {"key": variant}, "rated": rated}
     if tc_type is not None:
-        c["timeControl"] = {"type": tc_type, "limit": limit, "increment": 0}
+        c["timeControl"] = {"type": tc_type, "limit": limit, "increment": inc}
     return c
 
 check("standard casual clock accepted", lb.should_accept_challenge(challenge()) is True)
@@ -300,6 +300,17 @@ check("correspondence (no clock) rejected",
 check("too-fast rejected", lb.should_accept_challenge(challenge(limit=10)) is False)
 check("too-slow rejected", lb.should_accept_challenge(challenge(limit=99999)) is False)
 check("malformed payload rejected", lb.should_accept_challenge({}) is False)
+# Increment-aware floors: an increment makes fast games survivable, so a lower
+# base is accepted; zero-increment ultra-bullet stays declined (flag safety).
+check("bullet 1+0 accepted (zero-inc floor)",
+      lb.should_accept_challenge(challenge(limit=60, inc=0)) is True)
+check("zero-inc 45s declined (below zero-inc floor)",
+      lb.should_accept_challenge(challenge(limit=45, inc=0)) is False)
+check("fast 30+2 accepted (increment lowers the floor)",
+      lb.should_accept_challenge(challenge(limit=30, inc=2)) is True)
+check("zero-inc 30s declined but 30+1 accepted",
+      lb.should_accept_challenge(challenge(limit=30, inc=0)) is False
+      and lb.should_accept_challenge(challenge(limit=30, inc=1)) is True)
 
 # ---- Lichess: time allocation ----
 print("-- lichess_bot.clock_to_movetime --")
