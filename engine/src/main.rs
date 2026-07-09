@@ -69,6 +69,40 @@ fn main() {
             // yourfish eval -       -> read FENs from stdin, one score per line
             //                          (the batch FEN->score hook for data gen)
             use yourfish::eval::*;
+            // yourfish eval components -  -> CSV of the tunable component sub-scores
+            //                               per FEN from stdin (Texel-tuning hook).
+            //   ks is a middlegame-only term (weighted phase/24); mobility/pawns/
+            //   rooks/bishops enter mg and eg identically (full weight). Contempt 0
+            //   so the dump is a pure positional read.
+            if args.get(1).map(String::as_str) == Some("components") {
+                println!("ks,katt,mobility,pawns,rooks,bishops,phase,eval");
+                let stdin = std::io::stdin();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if std::io::BufRead::read_line(&mut stdin.lock(), &mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let fen = line.trim();
+                    if fen.is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut b) = Board::from_fen(fen) {
+                        let (pawns, wf, bf) = analyze_pawns(&b);
+                        let ks = evaluate_king_safety(&b, &wf, &bf);
+                        let katt = evaluate_king_attack(&b);
+                        let rooks = evaluate_rooks(&b, &wf, &bf);
+                        let bishops = evaluate_bishops(&b);
+                        let phase = get_game_phase(&b);
+                        let mob = evaluate_mobility(&mut b);
+                        let ev = evaluate(&mut b, false, 0);
+                        println!("{ks},{katt},{mob},{pawns},{rooks},{bishops},{phase},{ev}");
+                    } else {
+                        println!("ERR");
+                    }
+                }
+                return;
+            }
             let arg = args[1..].join(" ");
             if arg == "-" {
                 let stdin = std::io::stdin();

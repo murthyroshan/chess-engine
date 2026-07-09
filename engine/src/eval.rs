@@ -10,7 +10,7 @@
 //! truncating `/` — Python `//` floors and eval scores go negative.
 
 use crate::board::*;
-use crate::movegen::generate_moves;
+use crate::movegen::{generate_moves, BISHOP_DIRS, KING_DIRS, KNIGHT_DIRS, ROOK_DIRS};
 
 pub const DEFAULT_CONTEMPT: i32 = 50;
 
@@ -186,6 +186,112 @@ pub fn evaluate_king_safety(board: &Board, wf: &[i32; 8], bf: &[i32; 8]) -> i32 
         }
     }
     score
+}
+
+/// Weighted count of `by_side` pieces attacking a single square, using the same
+/// ray/jump geometry as `is_square_attacked` but summing per-attacker weights
+/// instead of early-returning. Queen counts once (via whichever ray reaches).
+fn square_attack_units(board: &Board, square: usize, by_side: i8) -> i32 {
+    let mb = &board.mailbox;
+    let sq_i = square as i32;
+    let mut units = 0;
+    let (pawn, knight, bishop, rook, queen) = if by_side == 1 {
+        (WP, WN, WB, WR, WQ)
+    } else {
+        (BP, BN, BB, BR, BQ)
+    };
+    let pawn_dirs: [i32; 2] = if by_side == 1 { [9, 11] } else { [-9, -11] };
+    for d in pawn_dirs {
+        if mb[(sq_i + d) as usize] == pawn {
+            units += 1;
+        }
+    }
+    for d in KNIGHT_DIRS {
+        if mb[(sq_i + d) as usize] == knight {
+            units += 2;
+        }
+    }
+    for d in BISHOP_DIRS {
+        let mut t = sq_i + d;
+        loop {
+            let dest = mb[t as usize];
+            if dest == bishop {
+                units += 2;
+                break;
+            }
+            if dest == queen {
+                units += 4;
+                break;
+            }
+            if dest != EMPTY {
+                break;
+            }
+            t += d;
+        }
+    }
+    for d in ROOK_DIRS {
+        let mut t = sq_i + d;
+        loop {
+            let dest = mb[t as usize];
+            if dest == rook {
+                units += 3;
+                break;
+            }
+            if dest == queen {
+                units += 4;
+                break;
+            }
+            if dest != EMPTY {
+                break;
+            }
+            t += d;
+        }
+    }
+    units
+}
+
+/// Weighted attacker pressure by `by_side` on the king's zone (the king square
+/// and its 8 neighbours that are on the board).
+fn king_zone_pressure(board: &Board, king_sq: usize, by_side: i8) -> i32 {
+    let mut units = square_attack_units(board, king_sq, by_side);
+    for d in KING_DIRS {
+        let z = (king_sq as i32 + d) as usize;
+        if board.mailbox[z] != OFF_BOARD {
+            units += square_attack_units(board, z, by_side);
+        }
+    }
+    units
+}
+
+/// Superlinear map from weighted attacker units to a centipawn danger penalty,
+/// capped. A lone piece is cheap; a swarm is disproportionately dangerous — the
+/// classic king-safety shape. `KING_ATTACK_DIV` is the tuning knob.
+const KING_ATTACK_DIV: i32 = 3;
+const KING_ATTACK_CAP_UNITS: i32 = 44;
+fn king_danger_cp(units: i32) -> i32 {
+    let u = units.min(KING_ATTACK_CAP_UNITS);
+    u * u / KING_ATTACK_DIV
+}
+
+/// King-attacker term missing from the old pawn-shield-only king safety: enemy
+/// pieces bearing on the squares around each king. White-relative (+ = White
+/// pressuring Black's king). Middlegame term — blended into `mg` only, like the
+/// existing king-safety term. This is what lets the eval smell a mating attack
+/// forming (e.g. the ...Qxd4?? into Bg6# loss) instead of grabbing material.
+pub fn evaluate_king_attack(board: &Board) -> i32 {
+    let wk = board.king_sq[0] as usize;
+    let bk = board.king_sq[1] as usize;
+    let on_black = if bk != 0 {
+        king_danger_cp(king_zone_pressure(board, bk, 1))
+    } else {
+        0
+    };
+    let on_white = if wk != 0 {
+        king_danger_cp(king_zone_pressure(board, wk, -1))
+    } else {
+        0
+    };
+    on_black - on_white
 }
 
 pub fn evaluate_rooks(board: &Board, wf: &[i32; 8], bf: &[i32; 8]) -> i32 {
@@ -409,10 +515,16 @@ pub fn evaluate_handcrafted(board: &mut Board, quiescence: bool, contempt: i32) 
     let rooks = evaluate_rooks(board, &wf, &bf);
     let bishops = evaluate_bishops(board);
     let mobility = if quiescence { 0 } else { evaluate_mobility(board) };
+    // King-attacker pressure: enemy pieces bearing on the king zone. The old
+    // king-safety term saw only the pawn shield, so the eval would grab material
+    // while walking into a mating attack (...Qxd4?? into Bg6#). Middlegame term,
+    // White-relative — into `mg` only, like king safety.
+    let king_attack = evaluate_king_attack(board);
     let tempo = if board.side == 1 { 15 } else { -15 };
     let phase = get_game_phase(board);
 
-    let mg = mg_mat + mg_pst + ks + pawn_score + rooks + bishops + mobility + tempo;
+    let mg =
+        mg_mat + mg_pst + ks + pawn_score + rooks + bishops + mobility + tempo + king_attack;
     let eg = eg_mat + eg_pst + pawn_score + rooks + bishops + mobility + tempo;
     // Python // is floor division — div_euclid, NOT the truncating `/`.
     let mut score = (mg * phase + eg * (24 - phase)).div_euclid(24);
