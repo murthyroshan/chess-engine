@@ -288,6 +288,15 @@ fn alphabeta(
         crate::eval::evaluate_acc(board, top, false, state.contempt)
     } * board.side as i32;
 
+    // Reverse futility pruning (static null move): at shallow depth, if the
+    // static eval already clears beta by a wide margin, a quiet reply almost
+    // certainly holds it — prune. Skipped in check and near mate scores.
+    if depth <= 6 && !in_check && beta.abs() < INF - 1000
+        && static_eval - 100 * depth >= beta
+    {
+        return static_eval;
+    }
+
     // Null-move pruning: R=2, needs a non-pawn piece for the side to move.
     if depth >= 3 && allow_null && !in_check {
         let side = board.side;
