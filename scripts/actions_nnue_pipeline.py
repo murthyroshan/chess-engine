@@ -115,35 +115,49 @@ def stage_datagen(minutes, cores, meta, games_per_round=120, depth=6):
     return total_new
 
 
-TEACHER_TARGET_ROWS = 2_000_000
+# v4 is a PURE Stockfish-self-play bank: the lichess teacher stage is off
+# (target 0) because that DB is a material-equal bubble (94% within 2 pawns).
+TEACHER_TARGET_ROWS = 0
 GAME_TARGET_ROWS = 2_000_000
 # Bank history:
 #   v2 dropped mate rows (21% of v1 was +/-2000 mate clamps -> training
 #      stalled at ~600cp RMSE) and |cp| > 1000.
-#   v3 adds SF-labeled self-play rows: the analysis DB is a material-equal
-#      bubble (94% within 2 pawns, queen imbalance 0.15%) so the v2 net was
-#      material-blind and lost 0/16 even at fixed depth. Game trajectories
-#      + Stockfish labels supply the missing coverage. v2 lichess rows stay
-#      valid; only the checkpoint restarts.
-BANK_VERSION = 3
+#   v3 added self-play rows labeled by Stockfish, but self-played with OUR
+#      engine at 60ms -> so weak the positions were mostly DECIDED (measured
+#      avg |material| 875cp, 42% queen-class, only 17% within a pawn). Mixed
+#      with the too-balanced lichess DB, the net plateaued (~148cp RMSE) and
+#      lost: it could count material but not judge near-balanced middlegames.
+#   v4 REBUILDS from scratch: drop both bad halves (lichess bubble + weak
+#      self-play) and bank ONLY Stockfish-vs-Stockfish self-play (book opening
+#      + random plies, SF plays out, its search score is the label). Measured
+#      distribution is realistic: ~66% within a pawn, ~1/3 imbalance tail,
+#      avg ~300cp -- the shape a competent eval must cover.
+BANK_VERSION = 4
 
 
 def apply_bank_version(meta):
     ver = meta.get("bank_ver", 1)
     if ver == BANK_VERSION:
         return
-    if ver < 2 and os.path.exists(CUM_CSV):
-        os.remove(CUM_CSV)  # v1 bank is mate-poisoned: only that one dies
+    # v4 is a full rebuild: the v2 lichess-DB rows are material-blind and the
+    # v3 weak-self-play rows are mostly-decided blowouts. Both go; the bank is
+    # rebuilt purely from realistic Stockfish self-play.
+    if os.path.exists(CUM_CSV):
+        os.remove(CUM_CSV)
     if os.path.exists(CKPT):
         os.remove(CKPT)
     meta["epochs_done"] = 0
+    meta["teacher_lines"] = 0
+    meta["game_rows"] = 0
+    meta["rows"] = 0
     meta["bank_ver"] = BANK_VERSION
-    print(f"[pipe] bank version -> v{BANK_VERSION}: checkpoint reset "
-          f"(CSV kept from v2+)", flush=True)
-    notify(f"bank v{BANK_VERSION}: adding SF-labeled self-play rows "
-           f"(target {GAME_TARGET_ROWS}) to fix material-blind coverage; "
-           "lichess rows kept, checkpoint reset for fresh training.",
-           title="🧹 BANK v3")
+    print(f"[pipe] bank version -> v{BANK_VERSION}: full rebuild, old CSV "
+          f"dropped (SF self-play only)", flush=True)
+    notify(f"bank v{BANK_VERSION}: full rebuild. Dropped the material-blind "
+           f"lichess rows AND the weak-self-play blowout rows; banking only "
+           f"realistic Stockfish self-play (target {GAME_TARGET_ROWS}, "
+           f"~300cp distribution). Checkpoint reset.",
+           title="🧹 BANK v4 — full rebuild")
 
 
 def stage_teacher(minutes, meta):
@@ -183,7 +197,7 @@ def stage_sf_datagen(minutes, meta):
     from sf_label_datagen import generate
     workers = max(2, (os.cpu_count() or 2) - 1)
     written = generate(sf, CUM_CSV, max_rows=GAME_TARGET_ROWS - have,
-                       max_seconds=minutes * 60, sf_depth=12,
+                       max_seconds=minutes * 60, sf_depth=10,
                        workers=workers, append=True)
     meta["game_rows"] = have + written
     return written
