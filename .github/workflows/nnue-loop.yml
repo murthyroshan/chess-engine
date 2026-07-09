@@ -39,18 +39,23 @@ jobs:
       - name: Loop stop-switch check
         id: gate
         run: |
-          if [ "${{ vars.NNUE_LOOP }}" = "off" ]; then
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          else
+          # SHELVED 2026-07-09: NNUE net failed across bank v1/v2/v3 — -470 Elo
+          # vs the handcrafted eval (1-15-0), val RMSE floored/rising ~141->147cp.
+          # Loop is now opt-IN: it runs only when NNUE_LOOP is explicitly "on",
+          # so the current run's chained successor exits without work and stops
+          # the loop. To resume, set repo variable NNUE_LOOP=on and dispatch.
+          if [ "${{ vars.NNUE_LOOP }}" = "on" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Notify loop stopped
         if: steps.gate.outputs.enabled == 'false'
         run: |
           pip -q install requests
-          python scripts/tg_notify.py --title "⏹ NNUE LOOP STOPPED" \
-            "Repo variable NNUE_LOOP is 'off' — this run exits without work and does not chain. Set it to 'on' and dispatch to resume."
+          python scripts/tg_notify.py --title "⏹ NNUE LOOP SHELVED" \
+            "NNUE shelved (opt-in): net lost -470 Elo across bank v1/v2/v3, val RMSE stuck ~140cp. This run exits without work and does not chain. Set repo variable NNUE_LOOP=on and dispatch to resume."
 
       - name: Set up Rust
         if: steps.gate.outputs.enabled == 'true'
