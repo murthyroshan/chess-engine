@@ -96,3 +96,4 @@ lichess_token.txt
 engine/target/
 engine/target_dev/
 weights*.bin
+accept_scores.json

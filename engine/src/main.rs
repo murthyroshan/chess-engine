@@ -45,6 +45,21 @@ fn main() {
             std::process::exit(2);
         }
     }
+    // --evalparams <file> is honored in every mode (Texel tuning: candidate
+    // eval constants). Like --nnue, a load failure is FATAL — silently falling
+    // back to defaults would poison tuning probes and A/B results.
+    if let Some(i) = args.iter().position(|a| a == "--evalparams") {
+        if let Some(path) = args.get(i + 1).cloned() {
+            if let Err(e) = yourfish::eval::load_eval_params(&path) {
+                eprintln!("fatal: eval params load failed: {e}");
+                std::process::exit(2);
+            }
+            args.drain(i..=i + 1);
+        } else {
+            eprintln!("fatal: --evalparams requires a file path");
+            std::process::exit(2);
+        }
+    }
     match args.first().map(String::as_str) {
         None | Some("uci") => yourfish::uci::uci_loop(),
         Some("perft") => {
@@ -137,6 +152,40 @@ fn main() {
                 println!("bishops:     {}", evaluate_bishops(&b));
                 println!("mobility:    {}", evaluate_mobility(&mut b));
                 println!("evaluate:    {}", evaluate(&mut b, false, DEFAULT_CONTEMPT));
+            }
+        }
+        Some("evalfens") => {
+            // yourfish evalfens <file> [--evalparams p]  (flag parsed above)
+            // Batch static-eval for the Texel tuner: <file> is either bare FENs
+            // (one per line) or the bank CSV (fen,score,result — FENs have no
+            // commas, so everything before the first comma is the FEN; a
+            // leading "fen,..." header is skipped). Prints one white-relative
+            // eval per line, contempt 0, full eval (mobility on). Order is
+            // preserved so the tuner can zip against labels.
+            use std::io::Write;
+            let path = args.get(1).unwrap_or_else(|| {
+                eprintln!("usage: yourfish evalfens <fens-or-csv-file>");
+                std::process::exit(2);
+            });
+            let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("{path}: {e}");
+                std::process::exit(2);
+            });
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with("fen,") {
+                    continue;
+                }
+                let fen = line.split(',').next().unwrap_or(line);
+                match Board::from_fen(fen) {
+                    Ok(mut b) => {
+                        let e = yourfish::eval::evaluate_handcrafted(&mut b, false, 0);
+                        writeln!(out, "{e}").unwrap();
+                    }
+                    Err(_) => writeln!(out, "ERR").unwrap(),
+                }
             }
         }
         Some("bench") => {

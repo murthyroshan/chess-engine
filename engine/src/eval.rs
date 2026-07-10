@@ -11,14 +11,126 @@
 
 use crate::board::*;
 use crate::movegen::{generate_moves, BISHOP_DIRS, KING_DIRS, KNIGHT_DIRS, ROOK_DIRS};
+use std::sync::OnceLock;
 
 pub const DEFAULT_CONTEMPT: i32 = 50;
 
+// ------------------------------------------------------- tunable parameters ---
+// Every scalar the Texel tuner may adjust, in one struct. `Default` is the
+// shipped hand-tuned eval; with no params file loaded the engine is
+// bit-identical to the constants it replaced (bench + oracle tests prove it).
+
+#[derive(Clone, Debug)]
+pub struct EvalParams {
+    // material (pawn fixed at 100 as the cp anchor; king not tunable)
+    pub piece_n: i32,
+    pub piece_b: i32,
+    pub piece_r: i32,
+    pub piece_q: i32,
+    // pawn structure
+    pub doubled: i32,
+    pub isolated: i32,
+    pub passed: [i32; 9],
+    // king safety (pawn shield / open files near king)
+    pub shield_pawn: i32,
+    pub king_open_file: i32,
+    pub king_open_file_extra: i32,
+    // king attack (superlinear pressure term)
+    pub katt_div: i32,
+    pub katt_cap: i32,
+    // rooks
+    pub rook_open: i32,
+    pub rook_open_extra: i32,
+    pub rook_seventh: i32,
+    // misc
+    pub bishop_pair: i32,
+    pub mobility: i32,
+    pub tempo: i32,
+    // per-piece-type PST scale, percent (100 = shipped tables)
+    pub pst_pct: [i32; 6], // P N B R Q K
+}
+
+impl Default for EvalParams {
+    fn default() -> EvalParams {
+        EvalParams {
+            piece_n: 320, piece_b: 330, piece_r: 500, piece_q: 900,
+            doubled: 10, isolated: 15,
+            passed: [0, 0, 0, 10, 20, 40, 70, 120, 0],
+            shield_pawn: 10, king_open_file: 15, king_open_file_extra: 10,
+            katt_div: 3, katt_cap: 44,
+            rook_open: 20, rook_open_extra: 15, rook_seventh: 20,
+            bishop_pair: 50, mobility: 2, tempo: 15,
+            pst_pct: [100; 6],
+        }
+    }
+}
+
+static PARAMS: OnceLock<EvalParams> = OnceLock::new();
+
+#[inline(always)]
+fn params() -> &'static EvalParams {
+    PARAMS.get_or_init(EvalParams::default)
+}
+
+/// Load tuner parameters from a `name value` per-line file. Must be called
+/// before the first evaluation (main does this while parsing argv). Unknown
+/// names are FATAL — a typo silently ignored would poison a tuning run.
+pub fn load_eval_params(path: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut p = EvalParams::default();
+    for (ln, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let (name, val) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+        let v: i32 = val.parse().map_err(|_| format!("line {}: bad value {val:?}", ln + 1))?;
+        match name {
+            "piece_n" => p.piece_n = v,
+            "piece_b" => p.piece_b = v,
+            "piece_r" => p.piece_r = v,
+            "piece_q" => p.piece_q = v,
+            "doubled" => p.doubled = v,
+            "isolated" => p.isolated = v,
+            "passed_3" => p.passed[3] = v,
+            "passed_4" => p.passed[4] = v,
+            "passed_5" => p.passed[5] = v,
+            "passed_6" => p.passed[6] = v,
+            "passed_7" => p.passed[7] = v,
+            "shield_pawn" => p.shield_pawn = v,
+            "king_open_file" => p.king_open_file = v,
+            "king_open_file_extra" => p.king_open_file_extra = v,
+            "katt_div" => p.katt_div = v.max(1),
+            "katt_cap" => p.katt_cap = v,
+            "rook_open" => p.rook_open = v,
+            "rook_open_extra" => p.rook_open_extra = v,
+            "rook_seventh" => p.rook_seventh = v,
+            "bishop_pair" => p.bishop_pair = v,
+            "mobility" => p.mobility = v,
+            "tempo" => p.tempo = v,
+            "pst_pawn_pct" => p.pst_pct[0] = v,
+            "pst_knight_pct" => p.pst_pct[1] = v,
+            "pst_bishop_pct" => p.pst_pct[2] = v,
+            "pst_rook_pct" => p.pst_pct[3] = v,
+            "pst_queen_pct" => p.pst_pct[4] = v,
+            "pst_king_pct" => p.pst_pct[5] = v,
+            _ => return Err(format!("line {}: unknown param {name:?}", ln + 1)),
+        }
+    }
+    PARAMS
+        .set(p)
+        .map_err(|_| "eval params already initialized (load before first eval)".to_string())
+}
+
 #[inline(always)]
 pub fn piece_value(p: i8) -> i32 {
+    let pr = params();
     match p {
-        WP => 100, WN => 320, WB => 330, WR => 500, WQ => 900, WK => 20000,
-        BP => -100, BN => -320, BB => -330, BR => -500, BQ => -900, BK => -20000,
+        WP => 100, WN => pr.piece_n, WB => pr.piece_b, WR => pr.piece_r,
+        WQ => pr.piece_q, WK => 20000,
+        BP => -100, BN => -pr.piece_n, BB => -pr.piece_b, BR => -pr.piece_r,
+        BQ => -pr.piece_q, BK => -20000,
         _ => 0,
     }
 }
@@ -91,10 +203,9 @@ fn pst_index(square: usize, color: i8) -> usize {
 
 // ------------------------------------------------------------ pawn terms ---
 
-/// Passed-pawn bonus indexed by rank 1..=8 (white view; black uses 9-rank).
-const PASSED_BONUS: [i32; 9] = [0, 0, 0, 10, 20, 40, 70, 120, 0];
-
 /// Returns (pawn structure score, white per-file counts, black per-file counts).
+/// Passed-pawn bonus comes from `params().passed`, indexed by rank 1..=8
+/// (white view; black uses 9-rank).
 pub fn analyze_pawns(board: &Board) -> (i32, [i32; 8], [i32; 8]) {
     let mb = &board.mailbox;
     let mut score = 0;
@@ -115,32 +226,33 @@ pub fn analyze_pawns(board: &Board) -> (i32, [i32; 8], [i32; 8]) {
             _ => {}
         }
     }
+    let pr = params();
     for &s in &wp {
         let f = file_of(s);
         let r = rank_of(s);
         if wf[f as usize] > 1 {
-            score -= 10;
+            score -= pr.doubled;
         }
         let iso = !((f > 0 && wf[(f - 1) as usize] > 0) || (f < 7 && wf[(f + 1) as usize] > 0));
         if iso {
-            score -= 15;
+            score -= pr.isolated;
         }
         if bp.iter().all(|&b| (file_of(b) - f).abs() > 1 || rank_of(b) <= r) {
-            score += PASSED_BONUS[r as usize];
+            score += pr.passed[r as usize];
         }
     }
     for &s in &bp {
         let f = file_of(s);
         let r = rank_of(s);
         if bf[f as usize] > 1 {
-            score += 10;
+            score += pr.doubled;
         }
         let iso = !((f > 0 && bf[(f - 1) as usize] > 0) || (f < 7 && bf[(f + 1) as usize] > 0));
         if iso {
-            score += 15;
+            score += pr.isolated;
         }
         if wp.iter().all(|&w| (file_of(w) - f).abs() > 1 || rank_of(w) >= r) {
-            score -= PASSED_BONUS[(9 - r) as usize];
+            score -= pr.passed[(9 - r) as usize];
         }
     }
     (score, wf, bf)
@@ -151,6 +263,7 @@ pub fn evaluate_king_safety(board: &Board, wf: &[i32; 8], bf: &[i32; 8]) -> i32 
     let mut score = 0;
     let wk_sq = board.king_sq[0] as usize;
     let bk_sq = board.king_sq[1] as usize;
+    let pr = params();
     if wk_sq != 0 {
         let f = file_of(wk_sq);
         let r = rank_of(wk_sq);
@@ -160,11 +273,12 @@ pub fn evaluate_king_safety(board: &Board, wf: &[i32; 8], bf: &[i32; 8]) -> i32 
                     && (1..=8).contains(&(r + dr))
                     && mb[sq(r + dr, f + df)] == WP
                 {
-                    score += 10;
+                    score += pr.shield_pawn;
                 }
             }
             if (0..=7).contains(&(f + df)) && wf[(f + df) as usize] == 0 {
-                score -= 15 + if bf[(f + df) as usize] == 0 { 10 } else { 0 };
+                score -= pr.king_open_file
+                    + if bf[(f + df) as usize] == 0 { pr.king_open_file_extra } else { 0 };
             }
         }
     }
@@ -177,11 +291,12 @@ pub fn evaluate_king_safety(board: &Board, wf: &[i32; 8], bf: &[i32; 8]) -> i32 
                     && (1..=8).contains(&(r + dr))
                     && mb[sq(r + dr, f + df)] == BP
                 {
-                    score -= 10;
+                    score -= pr.shield_pawn;
                 }
             }
             if (0..=7).contains(&(f + df)) && bf[(f + df) as usize] == 0 {
-                score += 15 + if wf[(f + df) as usize] == 0 { 10 } else { 0 };
+                score += pr.king_open_file
+                    + if wf[(f + df) as usize] == 0 { pr.king_open_file_extra } else { 0 };
             }
         }
     }
@@ -265,12 +380,11 @@ fn king_zone_pressure(board: &Board, king_sq: usize, by_side: i8) -> i32 {
 
 /// Superlinear map from weighted attacker units to a centipawn danger penalty,
 /// capped. A lone piece is cheap; a swarm is disproportionately dangerous — the
-/// classic king-safety shape. `KING_ATTACK_DIV` is the tuning knob.
-const KING_ATTACK_DIV: i32 = 3;
-const KING_ATTACK_CAP_UNITS: i32 = 44;
+/// classic king-safety shape. `katt_div` is the tuning knob.
 fn king_danger_cp(units: i32) -> i32 {
-    let u = units.min(KING_ATTACK_CAP_UNITS);
-    u * u / KING_ATTACK_DIV
+    let pr = params();
+    let u = units.min(pr.katt_cap);
+    u * u / pr.katt_div
 }
 
 /// King-attacker term missing from the old pawn-shield-only king safety: enemy
@@ -297,23 +411,24 @@ pub fn evaluate_king_attack(board: &Board) -> i32 {
 pub fn evaluate_rooks(board: &Board, wf: &[i32; 8], bf: &[i32; 8]) -> i32 {
     let mb = &board.mailbox;
     let mut score = 0;
+    let pr = params();
     for s in 20..100usize {
         let p = mb[s];
         if p == WR {
             let f = file_of(s) as usize;
             if wf[f] == 0 {
-                score += 20 + if bf[f] == 0 { 15 } else { 0 };
+                score += pr.rook_open + if bf[f] == 0 { pr.rook_open_extra } else { 0 };
             }
             if rank_of(s) == 7 {
-                score += 20;
+                score += pr.rook_seventh;
             }
         } else if p == BR {
             let f = file_of(s) as usize;
             if bf[f] == 0 {
-                score -= 20 + if wf[f] == 0 { 15 } else { 0 };
+                score -= pr.rook_open + if wf[f] == 0 { pr.rook_open_extra } else { 0 };
             }
             if rank_of(s) == 2 {
-                score -= 20;
+                score -= pr.rook_seventh;
             }
         }
     }
@@ -330,24 +445,26 @@ pub fn evaluate_bishops(board: &Board) -> i32 {
             _ => {}
         }
     }
-    (if wb >= 2 { 50 } else { 0 }) - (if bb >= 2 { 50 } else { 0 })
+    let pair = params().bishop_pair;
+    (if wb >= 2 { pair } else { 0 }) - (if bb >= 2 { pair } else { 0 })
 }
 
 /// +2 per pseudo-legal N/B/R/Q move for White, -2 for Black. Temporarily
 /// flips side to generate for both colors, exactly like Python.
 pub fn evaluate_mobility(board: &mut Board) -> i32 {
+    let mob = params().mobility;
     let orig = board.side;
     let mut score = 0;
     board.side = 1;
     for m in generate_moves(board) {
         if matches!(m.piece.abs(), p if p == WN || p == WB || p == WR || p == WQ) {
-            score += 2;
+            score += mob;
         }
     }
     board.side = -1;
     for m in generate_moves(board) {
         if matches!(m.piece.abs(), p if p == WN || p == WB || p == WR || p == WQ) {
-            score -= 2;
+            score -= mob;
         }
     }
     board.side = orig;
@@ -499,16 +616,17 @@ pub fn evaluate_handcrafted(board: &mut Board, quiescence: bool, contempt: i32) 
         mg_mat += mat;
         eg_mat += mat;
         let idx = pst_index(s, if p > 0 { 1 } else { -1 });
-        let (mg_t, eg_t): (&[i32; 64], &[i32; 64]) = match p.abs() {
-            x if x == WP => (&MG_PAWN, &EG_PAWN),
-            x if x == WN => (&MG_KNIGHT, &EG_KNIGHT),
-            x if x == WB => (&MG_BISHOP, &EG_BISHOP),
-            x if x == WR => (&MG_ROOK, &EG_ROOK),
-            x if x == WQ => (&MG_QUEEN, &EG_QUEEN),
-            _ => (&MG_KING, &EG_KING),
+        let (mg_t, eg_t, pt): (&[i32; 64], &[i32; 64], usize) = match p.abs() {
+            x if x == WP => (&MG_PAWN, &EG_PAWN, 0),
+            x if x == WN => (&MG_KNIGHT, &EG_KNIGHT, 1),
+            x if x == WB => (&MG_BISHOP, &EG_BISHOP, 2),
+            x if x == WR => (&MG_ROOK, &EG_ROOK, 3),
+            x if x == WQ => (&MG_QUEEN, &EG_QUEEN, 4),
+            _ => (&MG_KING, &EG_KING, 5),
         };
-        mg_pst += mg_t[idx] * color;
-        eg_pst += eg_t[idx] * color;
+        let pct = params().pst_pct[pt];
+        mg_pst += mg_t[idx] * color * pct / 100;
+        eg_pst += eg_t[idx] * color * pct / 100;
     }
     let (pawn_score, wf, bf) = analyze_pawns(board);
     let ks = evaluate_king_safety(board, &wf, &bf);
@@ -520,7 +638,7 @@ pub fn evaluate_handcrafted(board: &mut Board, quiescence: bool, contempt: i32) 
     // while walking into a mating attack (...Qxd4?? into Bg6#). Middlegame term,
     // White-relative — into `mg` only, like king safety.
     let king_attack = evaluate_king_attack(board);
-    let tempo = if board.side == 1 { 15 } else { -15 };
+    let tempo = if board.side == 1 { params().tempo } else { -params().tempo };
     let phase = get_game_phase(board);
 
     let mg =

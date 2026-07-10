@@ -300,17 +300,19 @@ check("correspondence (no clock) rejected",
 check("too-fast rejected", lb.should_accept_challenge(challenge(limit=10)) is False)
 check("too-slow rejected", lb.should_accept_challenge(challenge(limit=99999)) is False)
 check("malformed payload rejected", lb.should_accept_challenge({}) is False)
-# Increment-aware floors: an increment makes fast games survivable, so a lower
-# base is accepted; zero-increment ultra-bullet stays declined (flag safety).
-check("bullet 1+0 accepted (zero-inc floor)",
-      lb.should_accept_challenge(challenge(limit=60, inc=0)) is True)
-check("zero-inc 45s declined (below zero-inc floor)",
-      lb.should_accept_challenge(challenge(limit=45, inc=0)) is False)
-check("fast 30+2 accepted (increment lowers the floor)",
-      lb.should_accept_challenge(challenge(limit=30, inc=2)) is True)
-check("zero-inc 30s declined but 30+1 accepted",
-      lb.should_accept_challenge(challenge(limit=30, inc=0)) is False
-      and lb.should_accept_challenge(challenge(limit=30, inc=1)) is True)
+# No bullet: Lichess bullet = estimated duration (initial + 40*inc) < 180s.
+# We decline all bullet (our anti-flag clock makes us under-think and get
+# outplayed there); blitz and slower are accepted.
+check("bullet 1+0 declined", lb.should_accept_challenge(challenge(limit=60, inc=0)) is False)
+check("bullet 1+1 declined", lb.should_accept_challenge(challenge(limit=60, inc=1)) is False)
+check("bullet 2+1 declined (est 160 < 180)",
+      lb.should_accept_challenge(challenge(limit=120, inc=1)) is False)
+check("bullet 30+2 declined (est 110 < 180)",
+      lb.should_accept_challenge(challenge(limit=30, inc=2)) is False)
+check("blitz 3+0 accepted (est 180, the bullet/blitz boundary)",
+      lb.should_accept_challenge(challenge(limit=180, inc=0)) is True)
+check("blitz 3+2 accepted", lb.should_accept_challenge(challenge(limit=180, inc=2)) is True)
+check("blitz 5+3 accepted", lb.should_accept_challenge(challenge(limit=300, inc=3)) is True)
 
 # ---- Lichess: time allocation ----
 print("-- lichess_bot.clock_to_movetime --")

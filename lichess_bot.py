@@ -43,6 +43,9 @@ class BotConfig:
     # counts down, so it needs a bigger base to never flag at 2 concurrent.
     min_initial_secs: int = 60          # zero-increment floor: 1+0 and up
     min_initial_inc_secs: int = 30      # with inc >= 1: accept faster bases too
+    min_estimated_secs: int = 180       # NO BULLET: Lichess classes a game as
+                                        # bullet when estimated duration
+                                        # (initial + 40*inc) is < 180s
     max_initial_secs: int = 3600        # reject absurdly long / correspondence
     max_depth: int = 64                 # depth cap; time is the real limiter
     move_overhead_ms: int = 200         # network/latency safety buffer
@@ -85,8 +88,17 @@ def should_accept_challenge(challenge: dict, cfg: Optional[BotConfig] = None) ->
         inc = int(tc.get("increment") or 0)
         if initial > cfg.max_initial_secs:
             return False
-        # Increment-aware floor: an increment makes a fast game survivable, so
-        # we accept a lower base; zero-increment needs the bigger base.
+        # No bullet. Lichess classes a game as bullet when its estimated
+        # duration (initial + 40*inc) is under 180s. We decline bullet: our
+        # anti-flag time manager hoards the clock in short games and under-
+        # thinks, so we get outplayed rather than time out (2026-07-08 vs
+        # styx_reckless, 1+1 -> mated with 40s still on our clock, not a flag).
+        # Blitz+ gives the search enough time to be sound.
+        if initial + 40 * inc < cfg.min_estimated_secs:
+            return False
+        # Increment-aware base floor (hardware flag-safety): even within blitz,
+        # reject a dangerously low base. An increment rebuilds the clock so a
+        # lower base is survivable; zero-increment needs the bigger base.
         floor = cfg.min_initial_inc_secs if inc >= 1 else cfg.min_initial_secs
         return initial >= floor
     except Exception:
@@ -94,7 +106,8 @@ def should_accept_challenge(challenge: dict, cfg: Optional[BotConfig] = None) ->
 
 
 def clock_to_movetime(wtime_ms: int, btime_ms: int, winc_ms: int, binc_ms: int,
-                      side: str, cfg: Optional[BotConfig] = None) -> int:
+                      side: str, cfg: Optional[BotConfig] = None,
+                      cap_ms: Optional[int] = None) -> int:
     """Pure time allocation: how long to think on this move, in milliseconds.
 
     Simple, safe budgeting: spend ~1/30th of our remaining clock plus most of
@@ -124,8 +137,36 @@ def clock_to_movetime(wtime_ms: int, btime_ms: int, winc_ms: int, binc_ms: int,
     budget -= cfg.move_overhead_ms
     # Never commit more than a fraction of what we have left.
     budget = min(budget, remaining * 0.5)
-    budget = max(cfg.min_movetime_ms, min(cfg.max_movetime_ms, budget))
+    cap = cap_ms if cap_ms is not None else cfg.max_movetime_ms
+    budget = max(cfg.min_movetime_ms, min(cap, budget))
     return int(budget)
+
+
+def tc_movetime_cap(initial_ms: Optional[int], inc_ms: Optional[int],
+                    cfg: Optional[BotConfig] = None) -> int:
+    """Per-move think ceiling scaled to the time control.
+
+    Blitz keeps the configured cap; rapid/classical are allowed to think much
+    longer so the engine goes deeper, while the flag-safety panic tiers in
+    clock_to_movetime stay in force regardless. Estimated duration is
+    initial + 40*inc (Lichess's own speed classification).
+    """
+    cfg = cfg or BotConfig()
+    base = cfg.max_movetime_ms
+    if initial_ms is None:
+        return base
+    est = initial_ms / 1000.0 + 40.0 * ((inc_ms or 0) / 1000.0)
+    if est < 180:            # bullet (normally declined) — stay fast/shallow
+        return min(base, 1000)
+    if est < 480:            # blitz — use the clock surplus. A flat 4s cap left
+                             # 4+ min unused and under-thought sharp middlegames
+                             # (vbmWZkga: collapsed with 4:07 still on the clock);
+                             # ~initial/25 gives ~12s at 5+3, and clock_to_movetime's
+                             # remaining/30 taper + panic tiers keep it flag-safe.
+        return max(base, initial_ms // 25)
+    if est < 1500:           # rapid — go deeper
+        return max(base, 15000)
+    return max(base, 45000)  # classical — deepest
 
 
 def moves_to_board(moves_str: str, start_fen: str = STARTPOS_FEN):
@@ -333,6 +374,7 @@ class LichessBot:
         # One persistent external engine per game when configured (M8): its TT
         # stays warm across our moves, exactly like the in-process SearchState.
         client = None
+        engine_respawns = 0
         if self.cfg.engine_cmd:
             try:
                 client = UciEngineClient(self.cfg.engine_cmd)
@@ -345,6 +387,7 @@ class LichessBot:
         url = f"{LICHESS_API}/api/bot/game/stream/{game_id}"
         white_id = None
         start_fen = STARTPOS_FEN
+        move_cap_ms = self.cfg.max_movetime_ms   # TC-aware; set on gameFull
         try:
             with sess.get(url, stream=True) as resp:
                 for raw in resp.iter_lines():
@@ -357,8 +400,13 @@ class LichessBot:
                         ifen = event.get("initialFen") or "startpos"
                         start_fen = STARTPOS_FEN if ifen == "startpos" else ifen
                         gs = event.get("state", {})
+                        clk = event.get("clock") or {}
+                        move_cap_ms = tc_movetime_cap(clk.get("initial"),
+                                                      clk.get("increment"),
+                                                      self.cfg)
                         self._log(f"game {game_id}: we are "
-                                  f"{'White' if my_side(white_id, self.bot_id)=='w' else 'Black'}")
+                                  f"{'White' if my_side(white_id, self.bot_id)=='w' else 'Black'}"
+                                  f" ({event.get('speed','?')}, think cap {move_cap_ms}ms)")
                     elif etype == "gameState":
                         gs = event
                     else:  # chatLine, opponentGone, etc.
@@ -375,11 +423,24 @@ class LichessBot:
                         break
                     mt = clock_to_movetime(gs.get("wtime", 0), gs.get("btime", 0),
                                            gs.get("winc", 0), gs.get("binc", 0),
-                                           side, self.cfg)
+                                           side, self.cfg, move_cap_ms)
                     # Invariant: our turn ALWAYS produces a move. Every external
                     # failure mode (dead process, timeout/no bestmove, illegal
                     # move) degrades to the in-process engine instead of
                     # silently skipping the turn and flagging.
+                    # A DEAD external engine is retried on later moves (max 3
+                    # respawns/game) rather than abandoned: a transient spawn
+                    # failure (memory pressure, 2026-07-10 GBtdpvYY) must not
+                    # demote us to the weak in-process engine for 40 moves.
+                    if client is None and self.cfg.engine_cmd and engine_respawns < 3:
+                        engine_respawns += 1
+                        try:
+                            client = UciEngineClient(self.cfg.engine_cmd)
+                            self._log(f"game {game_id}: external engine respawned "
+                                      f"(attempt {engine_respawns}/3)")
+                        except Exception as e:
+                            self._log(f"game {game_id}: engine respawn failed ({e!r})")
+                            client = None
                     uci = None
                     external_tried = client is not None
                     if client is not None:

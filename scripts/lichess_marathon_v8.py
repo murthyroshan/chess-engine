@@ -1,0 +1,368 @@
+"""Lichess marathon v8 — 30 LOW / 40 MEDIUM / 30 HIGH, 2 boards, polite.
+
+Measured on this machine (i3-1115G4, 2C/4T): 2 concurrent engines lose
+only ~18% nps (fine); 3 lose 37% + swap risk -> MAX_PAR stays 2, engine
+Hash trimmed to 128MB each via YOURFISH_HASH_MB (set by the launcher).
+
+Politeness (the yesterday lesson): 60s between challenge attempts,
+20-min backoff when WE get 429, 30-min per-opponent retry cooldown,
+strict no-repeat since 2026-07-07 07:00 UTC. Games in progress are never
+interrupted; incoming challenges are accepted while capacity remains.
+
+Tier progress counts games vs the band's rating range since TODAY 07:00
+UTC (lichess's own history is the source of truth, so restarts can't
+corrupt the ladder). Daily stop: 100 games in the trailing 24h.
+"""
+import datetime
+import json
+import os
+import sys
+import threading
+import time
+
+REPO = r"C:\Users\tolet\Documents\antigravity\jolly-franklin"
+sys.path.insert(0, REPO)
+os.chdir(REPO)
+import requests
+
+import lichess_bot as lb
+
+START = datetime.datetime.now()
+FAILSAFE_HOURS = 14
+MAX_GAMES_24H = 100
+CHALLENGE_CADENCE_S = int(os.environ.get("YOURFISH_CHALLENGE_GAP_S", "240"))
+OPP_COOLDOWN_S = 5400   # 90 min: rotate through the whole pool before repeating
+                        # a bot (avoids re-hitting daily-capped opponents)
+NOREPEAT_EPOCH_MS = int(datetime.datetime(2026, 7, 7, 7, 0,
+                        tzinfo=datetime.timezone.utc).timestamp() * 1000)
+# 02:00 UTC today (~07:30 IST): starts today's 30/40/30 ladder just before
+# the first game of the day (the AshNostromo loss counts as MEDIUM 1/40).
+LADDER_EPOCH_MS = int(datetime.datetime(2026, 7, 8, 2, 0,
+                      tzinfo=datetime.timezone.utc).timestamp() * 1000)
+
+# Comfort-zone ladder (2026-07-09): vs <1700 we're 19-0-1, vs 1700-2000 we're
+# 4-1, but vs 2000+ we're 0-4-1. So cap challenges at 2000 (PRO_HI), drop the
+# HIGH tier entirely, and weight games toward LOW where we dominate.
+LOW_HI, MED_HI, PRO_HI = 1700, 2000, 2000
+LOW_NEED, MED_NEED, HIGH_NEED = 60, 20, 0
+
+# Outgoing-challenge time-control rotation: the bot now SENDS rapid and
+# classical too, not just blitz. Weighted toward blitz (most games per hour);
+# classical is rare (30+0 runs 30-60 min and ties up a board). Incoming
+# rapid/classical were already accepted. (clock_limit_s, increment_s, label)
+TIME_CONTROLS = [
+    (300, 3, "blitz"),       # 5+3
+    (180, 2, "blitz"),       # 3+2
+    (300, 3, "blitz"),       # 5+3
+    (600, 0, "rapid"),       # 10+0
+    (900, 10, "rapid"),      # 15+10
+    (300, 3, "blitz"),       # 5+3
+    (1800, 0, "classical"),  # 30+0
+]
+
+
+def fetch_history():
+    """(faced opponents, games last 24h, low/med/high since ladder epoch,
+    last_faced {opponent_id: unix seconds of most recent game})."""
+    played, total24, low, med, high = set(), 0, 0, 0, 0
+    faced_at = {}
+    day_ago_ms = int((time.time() - 86400) * 1000)
+    try:
+        r = requests.get("https://lichess.org/api/games/user/yourfishbot",
+                         params={"max": 250, "since": NOREPEAT_EPOCH_MS,
+                                 "moves": "false"},
+                         headers={"Accept": "application/x-ndjson"}, timeout=25)
+        for line in r.iter_lines():
+            if not line:
+                continue
+            g = json.loads(line)
+            players = g.get("players") or {}
+            white = ((players.get("white") or {}).get("user") or {}).get("name", "")
+            opp_side = "black" if white.lower() == "yourfishbot" else "white"
+            opp = (players.get(opp_side) or {})
+            name = ((opp.get("user") or {}).get("name")) or ""
+            if name:
+                played.add(name)
+                end_s = (g.get("lastMoveAt") or g.get("createdAt", 0)) / 1000.0
+                k = name.lower()
+                faced_at[k] = max(faced_at.get(k, 0), end_s)
+            created = g.get("createdAt", 0)
+            if created >= day_ago_ms:
+                total24 += 1
+            if created >= LADDER_EPOCH_MS:
+                oppr = opp.get("rating") or 0
+                if oppr < LOW_HI:
+                    low += 1
+                elif oppr < MED_HI:
+                    med += 1
+                else:
+                    high += 1
+    except Exception as e:  # noqa: BLE001
+        print(f"[marathon] history fetch failed: {e!r}", flush=True)
+    return played, total24, low, med, high, faced_at
+
+
+def fetch_pool():
+    out = []
+    try:
+        r = requests.get("https://lichess.org/api/bot/online", stream=True,
+                         timeout=20)
+        for line in r.iter_lines():
+            if not line:
+                continue
+            d = json.loads(line)
+            name = d.get("username") or (d.get("id") or "")
+            blitz = ((d.get("perfs") or {}).get("blitz") or {}).get("rating") or 0
+            if name and name.lower() != "yourfishbot" and 800 <= blitz <= PRO_HI:
+                out.append((name, blitz))
+    except Exception as e:  # noqa: BLE001
+        print(f"[marathon] pool fetch failed: {e!r}", flush=True)
+    return out
+
+
+token = open(os.path.join(REPO, "lichess_token.txt"), encoding="utf-8").read().strip()
+# ONE game at a time (2026-07-10): playing 2 rated blitz games concurrently on
+# this 2C/4T box split the engine's CPU exactly when precision mattered — we
+# lost BOTH (RedwoodBot rematch + DeMen100ns) in the same window. Quality over
+# throughput; supply is fine now that casual-mixing works.
+MAX_PAR = 1
+
+# --- persistent per-opponent cooldown state (survives restarts) --------------
+# The 90-min rotation used to be outgoing-only AND in-memory: restarts wiped
+# last_try, and INCOMING challenges (e.g. RedwoodBot re-matching us) bypassed
+# the cooldown entirely. Fixed 2026-07-10: last_try/last_faced persist to
+# marathon_state.json, and should_accept_challenge is wrapped so incoming
+# challengers we faced within OPP_COOLDOWN_S are declined too.
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "marathon_state.json")
+
+
+def _load_marathon_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return dict(d.get("last_try") or {}), dict(d.get("last_faced") or {})
+    except Exception:
+        return {}, {}
+
+
+def _save_marathon_state():
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"last_try": last_try, "last_faced": last_faced}, f)
+    except Exception:
+        pass
+
+
+last_try, last_faced = _load_marathon_state()
+
+_orig_accept = lb.should_accept_challenge
+
+
+def _cooldown_accept(challenge, cfg=None):
+    """Incoming challenges honour the same per-opponent rotation cooldown."""
+    try:
+        cid = ((challenge.get("challenger") or {}).get("id") or "").lower()
+        if cid:
+            since = time.time() - last_faced.get(cid, 0)
+            if since < OPP_COOLDOWN_S:
+                print(f"[marathon] declining incoming {cid}: faced them "
+                      f"{since / 60:.0f}min ago (rotation cooldown "
+                      f"{OPP_COOLDOWN_S // 60}min)", flush=True)
+                return False
+    except Exception:
+        pass
+    ok = _orig_accept(challenge, cfg)
+    if ok:
+        try:
+            cid = ((challenge.get("challenger") or {}).get("id") or "").lower()
+            if cid:
+                last_faced[cid] = time.time()
+                _save_marathon_state()
+        except Exception:
+            pass
+    return ok
+
+
+lb.should_accept_challenge = _cooldown_accept
+
+cfg = lb.BotConfig(engine_cmd=os.path.join("engine", "target", "release",
+                                           "yourfish.exe"),
+                   accept_rated=True, max_movetime_ms=4000,
+                   max_concurrent_games=MAX_PAR, move_overhead_ms=500)
+bot = lb.LichessBot(token, cfg)
+threading.Thread(target=bot.run, daemon=True).start()
+time.sleep(6)
+
+played, total24, low_n, med_n, high_n, _lf = fetch_history()
+for _k, _v in _lf.items():
+    last_faced[_k] = max(last_faced.get(_k, 0), _v)
+_save_marathon_state()
+pool = fetch_pool()
+print(f"[marathon] v8 resume: 24h={total24} low={low_n}/{LOW_NEED} "
+      f"med={med_n}/{MED_NEED} high={high_n}/{HIGH_NEED} "
+      f"faced={len(played)} pool={len(pool)}", flush=True)
+consec_fail = 0
+last_tier = None
+last_fetch = time.time()
+prev_active = set()
+challenge_n = 0
+
+# --- acceptance-biased challenging: prefer bots that actually accept us -------
+import json as _json
+
+ACCEPT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "accept_scores.json")
+
+
+def _load_accept():
+    try:
+        with open(ACCEPT_FILE, encoding="utf-8") as f:
+            return _json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_accept(d):
+    try:
+        with open(ACCEPT_FILE, "w", encoding="utf-8") as f:
+            _json.dump(d, f)
+    except Exception:
+        pass
+
+
+accept_score = _load_accept()
+for _n in ("maia1", "maia5", "maia9"):      # known reliable auto-accepters (seed)
+    accept_score.setdefault(_n, 6)
+
+
+def _akey(p):
+    return -accept_score.get(p[0].lower(), 0)
+
+
+while True:
+    now = datetime.datetime.now()
+    if (now - START).total_seconds() > FAILSAFE_HOURS * 3600 and not bot._active:
+        print("[marathon] failsafe reached", flush=True)
+        break
+    active = set(bot._active)
+    if prev_active - active:          # a game just finished: refresh the truth
+        played, total24, low_n, med_n, high_n, _lf = fetch_history()
+        for _k, _v in _lf.items():
+            last_faced[_k] = max(last_faced.get(_k, 0), _v)
+        _save_marathon_state()
+        print(f"[marathon] ladder: 24h={total24} low={low_n}/{LOW_NEED} "
+              f"med={med_n}/{MED_NEED} high={high_n}/{HIGH_NEED} "
+              f"({len(active)} running)", flush=True)
+    prev_active = active
+    if len(active) >= MAX_PAR:
+        time.sleep(8)
+        continue
+    done_all = (low_n >= LOW_NEED and med_n >= MED_NEED and high_n >= HIGH_NEED)
+    if (total24 >= MAX_GAMES_24H or done_all) and not active:
+        print(f"[marathon] DAY TARGET REACHED 24h={total24} "
+              f"low={low_n} med={med_n} high={high_n}", flush=True)
+        break
+    if total24 >= MAX_GAMES_24H:
+        time.sleep(8)
+        continue
+
+    if low_n < LOW_NEED:
+        tier, lo, hi = "LOW", 1000, LOW_HI
+    elif med_n < MED_NEED:
+        tier, lo, hi = "MEDIUM", LOW_HI, MED_HI
+    elif high_n < HIGH_NEED:
+        tier, lo, hi = "HIGH", MED_HI, PRO_HI
+    else:
+        time.sleep(15)
+        continue
+    if tier != last_tier:
+        print(f"[marathon] TIER {tier} ({lo}-{hi}) low={low_n}/{LOW_NEED} "
+              f"med={med_n}/{MED_NEED} high={high_n}/{HIGH_NEED}", flush=True)
+        last_tier = tier
+    if consec_fail >= 20:
+        print("[marathon] 20 straight failures - cooling off 15 min", flush=True)
+        time.sleep(900)
+        consec_fail = 0
+        pool = fetch_pool()
+        last_fetch = time.time()
+        continue
+
+    def fresh(band_lo, band_hi):
+        now_ = time.time()
+        return [p for p in pool
+                if band_lo <= p[1] < band_hi and p[0] not in played
+                and now_ - last_try.get(p[0], 0) > OPP_COOLDOWN_S
+                and now_ - last_faced.get(p[0].lower(), 0) > OPP_COOLDOWN_S]
+
+    mid = (lo + hi) / 2
+    # Prefer bots that actually accept us (learned + maia seed), then rating fit.
+    cands = sorted(fresh(lo, hi), key=lambda p: (_akey(p), abs(p[1] - mid)))
+    fill = False
+    if not cands:                     # band dry -> FILL from anyone eligible
+        cands = sorted(fresh(800, hi), key=lambda p: (_akey(p), -p[1]))
+        fill = bool(cands)
+    if not cands:
+        if time.time() - last_fetch > 180:
+            pool = fetch_pool()
+            last_fetch = time.time()
+        else:
+            time.sleep(45)
+        continue
+    name, rating = cands[0]
+    if fill:
+        print(f"[marathon] FILL game (tier {tier} dry): {name} ({rating})",
+              flush=True)
+    last_try[name] = time.time()
+    _save_marathon_state()
+    tc_lim, tc_inc, tc_label = TIME_CONTROLS[challenge_n % len(TIME_CONTROLS)]
+    # Supply fix (2026-07-10): most bots DECLINE our rated challenges at the
+    # rating gap, and the reliable auto-accepters are daily-capped. So send
+    # mostly CASUAL (accepted far more often) with ~1-in-3 rated so our real
+    # rating still moves when a reliable bot is available/uncapped.
+    rated = (challenge_n % 3 == 2)
+    challenge_n += 1
+    print(f"[marathon] challenge {name} ({rating}) @ {tc_lim // 60}+{tc_inc} "
+          f"[{tc_label}] {'RATED' if rated else 'casual'}", flush=True)
+    try:
+        ok = bot.create_challenge(name, clock_limit=tc_lim, clock_increment=tc_inc,
+                                  rated=rated)
+    except Exception as e:  # noqa: BLE001 - network blips must not kill the loop
+        # (2026-07-10: a transient DNS failure raised ConnectionError here and
+        # took the whole marathon down; treat as challenge-failed and back off)
+        print(f"[marathon] challenge error: {e!r} - backing off 120s", flush=True)
+        time.sleep(120)
+        ok = False
+    if not ok:
+        status = getattr(bot, "last_challenge_status", 0)
+        if status == 429:
+            # Escalating penalty windows observed two days running: probe
+            # only hourly so we look maximally polite while it ages out.
+            print("[marathon] 429 rate-limited by lichess - backing off 60 min",
+                  flush=True)
+            time.sleep(3600)
+            consec_fail = 0
+            continue
+        consec_fail += 1
+        time.sleep(CHALLENGE_CADENCE_S)
+        continue
+    consec_fail = 0
+    base = len(bot._active)
+    t0 = time.time()
+    while time.time() - t0 < 25 and len(bot._active) <= base:
+        time.sleep(3)
+    accepted = len(bot._active) > base
+    _k = name.lower()
+    accept_score[_k] = max(-5, min(20, accept_score.get(_k, 0)
+                                   + (3 if accepted else -1)))
+    _save_accept(accept_score)
+    if accepted:
+        last_faced[_k] = time.time()
+        _save_marathon_state()
+    if not accepted:
+        print(f"[marathon] {name} did not accept (score now {accept_score[_k]})",
+              flush=True)
+        time.sleep(CHALLENGE_CADENCE_S)   # unaccepted: polite pause
+
+print(f"[marathon] ENDED {datetime.datetime.now():%H:%M:%S} 24h={total24}",
+      flush=True)
