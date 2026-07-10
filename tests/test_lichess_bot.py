@@ -243,5 +243,65 @@ else:
     print("  SKIP: Rust engine not built (engine/target*/release/yourfish.exe)")
 
 
+# ------------------------------------------------------- chat commands -----
+print("-- chat_command_reply (pure) --")
+bot = lb.LichessBot("tok", session=FakeSession()); silence(bot)
+check("!help lists the commands", "!eval" in (bot.chat_command_reply("!help") or ""))
+_r = bot.chat_command_reply("!engine") or ""
+check("!engine describes the engine", "Rust" in _r)
+check("!engine has no repo link", "github" not in _r.lower() and "http" not in _r.lower())
+class _FakeCl:
+    def last_eval(self): return "+0.42 for me (depth 12)"
+check("!eval relays the engine's last eval",
+      bot.chat_command_reply("!eval", _FakeCl()) == "+0.42 for me (depth 12)")
+check("!eval degrades gracefully without an engine",
+      "ask again" in (bot.chat_command_reply("!eval") or "").lower())
+check("case/whitespace tolerant", bot.chat_command_reply("  !HELP ") is not None)
+check("non-commands stay silent", bot.chat_command_reply("nice move!") is None)
+
+print("-- UciEngineClient.last_eval parsing --")
+class _DummyEng: pass
+_cl = lb.UciEngineClient.__new__(lb.UciEngineClient)
+_cl._eng = _DummyEng()
+_cl._eng.last_info = "info depth 14 seldepth 20 score cp 35 nodes 9000 pv e2e4"
+check("parses a cp score", _cl.last_eval() == "+0.35 for me (depth 14)")
+_cl._eng.last_info = "info depth 22 score mate 3 pv f7f8q"
+check("parses a mate score", "mate in 3 for me" in (_cl.last_eval() or ""))
+_cl._eng.last_info = "info depth 22 score mate -2 pv e8f8"
+check("parses a mate-against score", "against me" in (_cl.last_eval() or ""))
+_cl._eng.last_info = ""
+check("None when no info line was captured", _cl.last_eval() is None)
+
+print("-- play_game: chatLine handling --")
+game = [
+    nd({"type": "gameFull", "id": "Gc", "white": {"id": "opp"}, "black": {"id": "yfbot"},
+        "initialFen": "startpos",
+        "state": {"type": "gameState", "moves": "", "wtime": 60000, "btime": 60000,
+                  "winc": 0, "binc": 0, "status": "started"}}),  # opp to move -> we stay silent
+    nd({"type": "chatLine", "username": "Opp", "text": "!engine", "room": "player"}),
+    nd({"type": "chatLine", "username": "YFBot", "text": "!help", "room": "player"}),  # ourselves
+    nd({"type": "chatLine", "username": "Opp", "text": "gl hf", "room": "player"}),    # not a command
+    nd({"type": "gameState", "moves": "", "status": "aborted"}),
+]
+s = FakeSession(account_id="yfbot", game_lines=game)
+chat_texts = []
+_orig_post = s.post
+def _rec_post(url, **kw):
+    if url.endswith("/chat"):
+        chat_texts.append(kw.get("data", {}).get("text", ""))
+    return _orig_post(url, **kw)
+s.post = _rec_post
+bot = lb.LichessBot("tok", FAST, session=s); silence(bot); bot.bot_id = "yfbot"
+bot.play_game("Gc")
+check("greets on gameFull", any(t.startswith("Hi! YourFish") for t in chat_texts))
+check("answers the opponent's !engine", any("Rust" in t for t in chat_texts))
+check("ignores our own !help message", not any(t.startswith("Commands:") for t in chat_texts))
+check("stays silent on plain chatter", not any("gl hf" in t for t in chat_texts))
+check("says gg when the game ends", any("Good game" in t for t in chat_texts))
+check("no repo link in any chat message",
+      all("github" not in t.lower() and "http" not in t.lower() for t in chat_texts))
+check("chatLine never triggers a move", len(move_posts(s)) == 0)
+
+
 print(f"\n=== Results: {'all passed' if _fail == 0 else str(_fail) + ' FAILED'} ===")
 sys.exit(1 if _fail else 0)

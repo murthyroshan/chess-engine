@@ -252,6 +252,21 @@ class UciEngineClient:
                                  start_fen=fen)
         return uci if uci and uci != "0000" else None
 
+    def last_eval(self) -> Optional[str]:
+        """Human-readable score/depth from the last search's final info line
+        (side-to-move POV, i.e. ours), or None when nothing was captured."""
+        toks = getattr(self._eng, "last_info", "").split()
+        try:
+            depth = toks[toks.index("depth") + 1]
+            i = toks.index("score")
+            kind, val = toks[i + 1], int(toks[i + 2])
+        except (ValueError, IndexError):
+            return None
+        if kind == "mate":
+            whose = "for me" if val > 0 else "against me"
+            return f"mate in {abs(val)} {whose} (depth {depth})"
+        return f"{val / 100.0:+.2f} for me (depth {depth})"
+
     def quit(self) -> None:
         self._eng.quit()
 
@@ -316,6 +331,30 @@ class LichessBot:
         self._http().post(f"{LICHESS_API}/api/challenge/{challenge_id}/decline")
         self._log(f"declined challenge {challenge_id}")
 
+    def send_chat(self, game_id: str, text: str, room: str = "player") -> None:
+        """Post a chat message into a game. Best-effort: chat must never be
+        able to disturb play, so every failure is swallowed after a log."""
+        try:
+            self._http().post(f"{LICHESS_API}/api/bot/game/{game_id}/chat",
+                              data={"room": room, "text": text})
+        except Exception as e:  # noqa: BLE001 - cosmetic feature
+            self._log(f"game {game_id}: chat failed ({e!r})")
+
+    def chat_command_reply(self, text: str, client=None) -> Optional[str]:
+        """Map a '!command' chat message to a reply, or None to stay silent.
+        Pure (no I/O) so it is unit-testable without a game."""
+        cmd = (text or "").strip().lower()
+        if cmd == "!help":
+            return "Commands: !eval — my current evaluation · !engine — about me"
+        if cmd == "!engine":
+            return ("I'm YourFish 🐟 — a from-scratch engine: Rust alpha-beta "
+                    "search with a hand-crafted evaluation and its own "
+                    "opening book.")
+        if cmd == "!eval":
+            ev = client.last_eval() if client is not None else None
+            return ev or "No evaluation yet — ask again after my next move!"
+        return None
+
     def create_challenge(self, username: str, clock_limit: int = 300,
                          clock_increment: int = 3, rated: bool = False,
                          color: str = "random", variant: str = "standard") -> bool:
@@ -368,13 +407,16 @@ class LichessBot:
         is honoured so from-position games start from the right board.
         """
         import json
+        import time as _time
         from yourfish import SearchState, legal_moves
         sess = self._http()
         state = SearchState()
+        last_chat_reply = 0.0   # throttle !command replies (one per 3s)
         # One persistent external engine per game when configured (M8): its TT
         # stays warm across our moves, exactly like the in-process SearchState.
         client = None
         engine_respawns = 0
+        greeted = False   # greet once per game, even if the stream reconnects
         if self.cfg.engine_cmd:
             try:
                 client = UciEngineClient(self.cfg.engine_cmd)
@@ -407,13 +449,33 @@ class LichessBot:
                         self._log(f"game {game_id}: we are "
                                   f"{'White' if my_side(white_id, self.bot_id)=='w' else 'Black'}"
                                   f" ({event.get('speed','?')}, think cap {move_cap_ms}ms)")
+                        if not greeted:
+                            greeted = True
+                            self.send_chat(game_id,
+                                           "Hi! YourFish here — a handcrafted "
+                                           "Rust engine. Good luck, have fun! 🐟")
                     elif etype == "gameState":
                         gs = event
-                    else:  # chatLine, opponentGone, etc.
+                    elif etype == "chatLine":
+                        # Opponent/spectator !commands. Never answer our own
+                        # messages, and at most one reply per 3s so a chat
+                        # storm can never eat API budget mid-game.
+                        if ((event.get("username") or "").lower()
+                                != (self.bot_id or "").lower()
+                                and _time.time() - last_chat_reply >= 3.0):
+                            reply = self.chat_command_reply(
+                                event.get("text", ""), client)
+                            if reply:
+                                last_chat_reply = _time.time()
+                                self.send_chat(game_id, reply,
+                                               room=event.get("room") or "player")
+                        continue
+                    else:  # opponentGone, etc.
                         continue
                     status = gs.get("status", "started")
                     if status not in ("started", "created"):
                         self._log(f"game {game_id} ended: {status}")
+                        self.send_chat(game_id, "Good game, thanks! 🐟")
                         break
                     board = moves_to_board(gs.get("moves", ""), start_fen)
                     side = "w" if board.side == 1 else "b"

@@ -160,16 +160,25 @@ _orig_accept = lb.should_accept_challenge
 
 
 def _cooldown_accept(challenge, cfg=None):
-    """Incoming challenges honour the same per-opponent rotation cooldown."""
+    """Incoming challenges honour the per-opponent rotation cooldown — EXCEPT
+    rated challenges from 1800+ peers (2026-07-10, user call): those are the
+    rating-relevant games we're starving for, while the farm-loop rematches
+    the cooldown exists to stop were casual/weak-rated."""
     try:
-        cid = ((challenge.get("challenger") or {}).get("id") or "").lower()
-        if cid:
+        challenger = challenge.get("challenger") or {}
+        cid = (challenger.get("id") or "").lower()
+        peer_rated = (bool(challenge.get("rated"))
+                      and (challenger.get("rating") or 0) >= 1800)
+        if cid and not peer_rated:
             since = time.time() - last_faced.get(cid, 0)
             if since < OPP_COOLDOWN_S:
                 print(f"[marathon] declining incoming {cid}: faced them "
                       f"{since / 60:.0f}min ago (rotation cooldown "
                       f"{OPP_COOLDOWN_S // 60}min)", flush=True)
                 return False
+        elif cid and peer_rated:
+            print(f"[marathon] incoming RATED peer {cid} "
+                  f"({challenger.get('rating')}) - cooldown bypassed", flush=True)
     except Exception:
         pass
     ok = _orig_accept(challenge, cfg)
@@ -289,9 +298,13 @@ while True:
         continue
 
     def fresh(band_lo, band_hi):
+        # 2026-07-10: the strict never-repeat (`played`) exhausted the pool
+        # (52 of ~61 online bots faced -> FILL games vs 971s). The 90-min
+        # cooldown IS the rotation now: variety guaranteed, permanent
+        # exclusion retired.
         now_ = time.time()
         return [p for p in pool
-                if band_lo <= p[1] < band_hi and p[0] not in played
+                if band_lo <= p[1] < band_hi
                 and now_ - last_try.get(p[0], 0) > OPP_COOLDOWN_S
                 and now_ - last_faced.get(p[0].lower(), 0) > OPP_COOLDOWN_S]
 

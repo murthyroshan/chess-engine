@@ -125,6 +125,7 @@ class UciEngine:
     def __init__(self, cmd: str, name: str):
         self.name = name
         self.cmd = cmd
+        self.last_info = ""   # final "info ... score ..." line of the last search
         if os.name == "nt":
             # posix=False keeps backslashes in Windows paths intact, but leaves
             # surrounding quotes on tokens — strip matched quotes ourselves.
@@ -198,6 +199,10 @@ class UciEngine:
                 if self.proc.poll() is not None:
                     return None
                 continue
+            if line.startswith("info") and " score " in line:
+                # Kept for callers that want the final search stats (the
+                # lichess bot's !eval chat command); the harness ignores it.
+                self.last_info = line
             if line.startswith("bestmove"):
                 parts = line.split()
                 return parts[1] if len(parts) > 1 else None

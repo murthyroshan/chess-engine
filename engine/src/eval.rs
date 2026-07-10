@@ -46,6 +46,11 @@ pub struct EvalParams {
     pub bishop_pair: i32,
     pub mobility: i32,
     pub tempo: i32,
+    // NEW terms (default 0 = term off = shipped behavior; enabled via
+    // --evalparams for gating, defaults flipped only after a winning A/B)
+    pub rook_behind_passer: i32,
+    pub passed_blocker_pct: i32,
+    pub knight_outpost: i32,
     // per-piece-type PST scale, percent (100 = shipped tables)
     pub pst_pct: [i32; 6], // P N B R Q K
 }
@@ -60,6 +65,7 @@ impl Default for EvalParams {
             katt_div: 3, katt_cap: 44,
             rook_open: 20, rook_open_extra: 15, rook_seventh: 20,
             bishop_pair: 50, mobility: 2, tempo: 15,
+            rook_behind_passer: 0, passed_blocker_pct: 0, knight_outpost: 0,
             pst_pct: [100; 6],
         }
     }
@@ -109,6 +115,9 @@ pub fn load_eval_params(path: &str) -> Result<(), String> {
             "bishop_pair" => p.bishop_pair = v,
             "mobility" => p.mobility = v,
             "tempo" => p.tempo = v,
+            "rook_behind_passer" => p.rook_behind_passer = v,
+            "passed_blocker_pct" => p.passed_blocker_pct = v.clamp(0, 100),
+            "knight_outpost" => p.knight_outpost = v,
             "pst_pawn_pct" => p.pst_pct[0] = v,
             "pst_knight_pct" => p.pst_pct[1] = v,
             "pst_bishop_pct" => p.pst_pct[2] = v,
@@ -238,7 +247,31 @@ pub fn analyze_pawns(board: &Board) -> (i32, [i32; 8], [i32; 8]) {
             score -= pr.isolated;
         }
         if bp.iter().all(|&b| (file_of(b) - f).abs() > 1 || rank_of(b) <= r) {
-            score += pr.passed[r as usize];
+            let mut bonus = pr.passed[r as usize];
+            // Blockaded passer: an enemy piece on the stop square kills most
+            // of a passer's value (it can't advance and ties nothing down).
+            if pr.passed_blocker_pct > 0 && r < 8 {
+                let occ = mb[sq(r + 1, f)];
+                if occ != EMPTY && occ != OFF_BOARD && occ < 0 {
+                    bonus = bonus * (100 - pr.passed_blocker_pct) / 100;
+                }
+            }
+            score += bonus;
+            // Rook behind its own passer (Tarrasch): the rook pushes the pawn
+            // and gains range as it advances. First piece behind must be it.
+            if pr.rook_behind_passer > 0 {
+                let mut rr = r - 1;
+                while rr >= 1 {
+                    let q = mb[sq(rr, f)];
+                    if q != EMPTY {
+                        if q == WR {
+                            score += pr.rook_behind_passer;
+                        }
+                        break;
+                    }
+                    rr -= 1;
+                }
+            }
         }
     }
     for &s in &bp {
@@ -252,7 +285,27 @@ pub fn analyze_pawns(board: &Board) -> (i32, [i32; 8], [i32; 8]) {
             score += pr.isolated;
         }
         if wp.iter().all(|&w| (file_of(w) - f).abs() > 1 || rank_of(w) >= r) {
-            score -= pr.passed[(9 - r) as usize];
+            let mut bonus = pr.passed[(9 - r) as usize];
+            if pr.passed_blocker_pct > 0 && r > 1 {
+                let occ = mb[sq(r - 1, f)];
+                if occ != EMPTY && occ != OFF_BOARD && occ > 0 {
+                    bonus = bonus * (100 - pr.passed_blocker_pct) / 100;
+                }
+            }
+            score -= bonus;
+            if pr.rook_behind_passer > 0 {
+                let mut rr = r + 1;
+                while rr <= 8 {
+                    let q = mb[sq(rr, f)];
+                    if q != EMPTY {
+                        if q == BR {
+                            score -= pr.rook_behind_passer;
+                        }
+                        break;
+                    }
+                    rr += 1;
+                }
+            }
         }
     }
     (score, wf, bf)
@@ -471,6 +524,60 @@ pub fn evaluate_mobility(board: &mut Board) -> i32 {
     score
 }
 
+/// Knight outposts (middlegame): a knight on ranks 4-6 (own view), defended
+/// by a friendly pawn, on a square no enemy pawn can ever attack (no enemy
+/// pawn ahead on an adjacent file). Default weight 0 = term off.
+pub fn evaluate_outposts(board: &Board) -> i32 {
+    let pr = params();
+    if pr.knight_outpost == 0 {
+        return 0;
+    }
+    let mb = &board.mailbox;
+    let mut score = 0;
+    for s in 20..100usize {
+        let p = mb[s];
+        if p != WN && p != BN {
+            continue;
+        }
+        let f = file_of(s);
+        let r = rank_of(s);
+        if p == WN && (4..=6).contains(&r) {
+            let defended = (f > 0 && mb[sq(r - 1, f - 1)] == WP)
+                || (f < 7 && mb[sq(r - 1, f + 1)] == WP);
+            if !defended {
+                continue;
+            }
+            let mut safe = true;
+            for rr in (r + 1)..=8 {
+                if (f > 0 && mb[sq(rr, f - 1)] == BP) || (f < 7 && mb[sq(rr, f + 1)] == BP) {
+                    safe = false;
+                    break;
+                }
+            }
+            if safe {
+                score += pr.knight_outpost;
+            }
+        } else if p == BN && (3..=5).contains(&r) {
+            let defended = (f > 0 && mb[sq(r + 1, f - 1)] == BP)
+                || (f < 7 && mb[sq(r + 1, f + 1)] == BP);
+            if !defended {
+                continue;
+            }
+            let mut safe = true;
+            for rr in 1..r {
+                if (f > 0 && mb[sq(rr, f - 1)] == WP) || (f < 7 && mb[sq(rr, f + 1)] == WP) {
+                    safe = false;
+                    break;
+                }
+            }
+            if safe {
+                score -= pr.knight_outpost;
+            }
+        }
+    }
+    score
+}
+
 pub fn get_game_phase(board: &Board) -> i32 {
     let mut phase = 0;
     for s in 20..100usize {
@@ -638,11 +745,14 @@ pub fn evaluate_handcrafted(board: &mut Board, quiescence: bool, contempt: i32) 
     // while walking into a mating attack (...Qxd4?? into Bg6#). Middlegame term,
     // White-relative — into `mg` only, like king safety.
     let king_attack = evaluate_king_attack(board);
+    // Knight outposts: middlegame term like katt (an outpost's value fades as
+    // pieces come off). Zero-weight by default.
+    let outposts = evaluate_outposts(board);
     let tempo = if board.side == 1 { params().tempo } else { -params().tempo };
     let phase = get_game_phase(board);
 
-    let mg =
-        mg_mat + mg_pst + ks + pawn_score + rooks + bishops + mobility + tempo + king_attack;
+    let mg = mg_mat + mg_pst + ks + pawn_score + rooks + bishops + mobility + tempo
+        + king_attack + outposts;
     let eg = eg_mat + eg_pst + pawn_score + rooks + bishops + mobility + tempo;
     // Python // is floor division — div_euclid, NOT the truncating `/`.
     let mut score = (mg * phase + eg * (24 - phase)).div_euclid(24);

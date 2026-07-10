@@ -20,7 +20,9 @@ import time
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _ROOT)
+sys.path.insert(0, os.path.join(_ROOT, "tools"))  # nnue_train lives in tools/
 from nnue_train import AdamOptimizer, _fen_to_features
 from yourfish import NNUE_SCALE, NNUE_HIDDEN1_SIZE, NNUEWeights
 
