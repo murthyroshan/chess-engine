@@ -162,11 +162,16 @@ fn mvv_lva(m: &Move) -> i32 {
     mvv_lva_value(m.captured) * 10 - mvv_lva_value(m.piece)
 }
 
-/// TT move -> captures/promotions (MVV-LVA) -> killers -> quiets (history).
+/// TT move -> good captures/promotions (MVV-LVA) -> killers -> quiets
+/// (history) -> LOSING captures (SEE < 0) dead last.
 /// Stable sorts keep generation order on ties, matching Python's sort.
-fn order_moves(state: &SearchState, moves: Vec<Move>, tt_move: Option<MoveKey>, ply: usize) -> Vec<Move> {
+/// MVV-LVA alone ranks QxP(defended) above every quiet move; SEE demotes
+/// exchanges that lose material so the search tries real candidates first.
+fn order_moves(state: &SearchState, board: &mut Board, moves: Vec<Move>,
+               tt_move: Option<MoveKey>, ply: usize) -> Vec<Move> {
     let mut tl = Vec::new();
     let mut cl = Vec::new();
+    let mut bl = Vec::new(); // losing captures
     let mut kl = Vec::new();
     let mut ql = Vec::new();
     for m in moves {
@@ -174,7 +179,14 @@ fn order_moves(state: &SearchState, moves: Vec<Move>, tt_move: Option<MoveKey>, 
         if tt_move == Some(mk) {
             tl.push(m);
         } else if m.captured != EMPTY || m.promotion != EMPTY {
-            cl.push(m);
+            // SEE covers plain captures only (EP/promotions report 0 = good).
+            if m.captured != EMPTY && m.promotion == EMPTY && !m.is_en_passant
+                && static_exchange_eval(board, m) < 0
+            {
+                bl.push(m);
+            } else {
+                cl.push(m);
+            }
         } else if state.is_killer(mk, ply) {
             kl.push(m);
         } else {
@@ -182,6 +194,7 @@ fn order_moves(state: &SearchState, moves: Vec<Move>, tt_move: Option<MoveKey>, 
         }
     }
     cl.sort_by_key(|m| -mvv_lva(m));
+    bl.sort_by_key(|m| -mvv_lva(m));
     ql.sort_by_key(|m| -state.history[m.piece.unsigned_abs() as usize][m.to as usize]);
     // Python shuffles history-less root quiets for variety; we stay
     // deterministic (variety comes from opponents, determinism aids debugging).
@@ -189,6 +202,7 @@ fn order_moves(state: &SearchState, moves: Vec<Move>, tt_move: Option<MoveKey>, 
     out.append(&mut cl);
     out.append(&mut kl);
     out.append(&mut ql);
+    out.append(&mut bl);
     out
 }
 
@@ -324,12 +338,22 @@ fn alphabeta(
     let mut legal_found = false;
     let mut best_move_so_far: Option<MoveKey> = None;
     let original_alpha = alpha;
-    let ordered = order_moves(state, generate_moves(board), tt_move, ply.min(i32::MAX) as usize);
+    let generated = generate_moves(board);
+    let ordered = order_moves(state, board, generated, tt_move, ply.min(i32::MAX) as usize);
     let mut moves_searched = 0;
 
     for m in ordered {
         let is_quiet = m.captured == EMPTY && m.promotion == EMPTY;
         if futility && is_quiet && !in_check {
+            continue;
+        }
+        // SEE pruning: at shallow depth, a capture that loses material by a
+        // widening margin is not worth a full subtree — the qsearch already
+        // refuses to stand on it. Only once a legal move exists (mate safety).
+        if depth <= 3 && !in_check && legal_found
+            && m.captured != EMPTY && m.promotion == EMPTY && !m.is_en_passant
+            && static_exchange_eval(board, m) < -100 * depth
+        {
             continue;
         }
         let u = board.make_move(m);
@@ -469,7 +493,8 @@ pub fn iterative_deepening(
         loop {
             let orig_a = alpha;
             let orig_b = beta;
-            let ordered = order_moves(state, generate_moves(board), best_move.map(|m| move_key(&m)), 0);
+            let generated = generate_moves(board);
+            let ordered = order_moves(state, board, generated, best_move.map(|m| move_key(&m)), 0);
             let mut depth_best: Option<Move> = None;
             let mut score = -INF;
             for m in ordered {

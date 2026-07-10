@@ -272,6 +272,24 @@ check("parses a mate-against score", "against me" in (_cl.last_eval() or ""))
 _cl._eng.last_info = ""
 check("None when no info line was captured", _cl.last_eval() is None)
 
+print("-- kibitz_line (spectator commentary, pure) --")
+st = {}
+check("first cp result is silent (no baseline yet)",
+      lb.kibitz_line(st, "cp", 20, 12, True) is None)
+check("small change stays silent", lb.kibitz_line(st, "cp", 80, 12, True) is None)
+_m = lb.kibitz_line(st, "cp", 260, 14, True)
+check(">=150cp swing produces a line", _m is not None and "+0.80" in _m and "+2.60" in _m)
+st2 = {}
+lb.kibitz_line(st2, "cp", 100, 10, False)          # we are Black: stm +100 = White -1.00
+_m2 = lb.kibitz_line(st2, "cp", 300, 10, False)    # stm +300 = White -3.00 -> swing 2.00
+check("black POV flips the reported sign", _m2 is not None and "-1.00" in _m2 and "-3.00" in _m2)
+st3 = {}
+check("mate found announces once",
+      lb.kibitz_line(st3, "mate", 4, 20, True) == "Found it — mate in 4. 🐟")
+check("mate not re-announced", lb.kibitz_line(st3, "mate", 3, 20, True) is None)
+check("mate AGAINST us stays classy-silent",
+      lb.kibitz_line({}, "mate", -3, 20, True) is None)
+
 print("-- play_game: chatLine handling --")
 game = [
     nd({"type": "gameFull", "id": "Gc", "white": {"id": "opp"}, "black": {"id": "yfbot"},

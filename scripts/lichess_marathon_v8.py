@@ -44,7 +44,7 @@ LADDER_EPOCH_MS = int(datetime.datetime(2026, 7, 8, 2, 0,
 # 4-1, but vs 2000+ we're 0-4-1. So cap challenges at 2000 (PRO_HI), drop the
 # HIGH tier entirely, and weight games toward LOW where we dominate.
 LOW_HI, MED_HI, PRO_HI = 1700, 2000, 2000
-LOW_NEED, MED_NEED, HIGH_NEED = 60, 20, 0
+LOW_NEED, MED_NEED, HIGH_NEED = 60, 40, 0
 
 # Outgoing-challenge time-control rotation: the bot now SENDS rapid and
 # classical too, not just blitz. Weighted toward blitz (most games per hour);
@@ -105,7 +105,7 @@ def fetch_history():
 def fetch_pool():
     out = []
     try:
-        r = requests.get("https://lichess.org/api/bot/online", stream=True,
+        r = requests.get("https://lichess.org/api/bot/online?nb=300", stream=True,
                          timeout=20)
         for line in r.iter_lines():
             if not line:
@@ -276,10 +276,12 @@ while True:
         time.sleep(8)
         continue
 
-    if low_n < LOW_NEED:
-        tier, lo, hi = "LOW", 1000, LOW_HI
-    elif med_n < MED_NEED:
+    # 2026-07-10 (user): hunt 1700-2000 FIRST; lower bots are the fallback
+    # (FILL) when no medium is fresh/accepting - not the main diet.
+    if med_n < MED_NEED:
         tier, lo, hi = "MEDIUM", LOW_HI, MED_HI
+    elif low_n < LOW_NEED:
+        tier, lo, hi = "LOW", 1000, LOW_HI
     elif high_n < HIGH_NEED:
         tier, lo, hi = "HIGH", MED_HI, PRO_HI
     else:
@@ -333,7 +335,9 @@ while True:
     # rating gap, and the reliable auto-accepters are daily-capped. So send
     # mostly CASUAL (accepted far more often) with ~1-in-3 rated so our real
     # rating still moves when a reliable bot is available/uncapped.
-    rated = (challenge_n % 3 == 2)
+    # 2026-07-10 (user): rapid/classical go RATED always (build real ratings
+    # there); blitz keeps the accept-friendly 1-in-3 rated mix.
+    rated = tc_label != "blitz" or (challenge_n % 3 == 2)
     challenge_n += 1
     print(f"[marathon] challenge {name} ({rating}) @ {tc_lim // 60}+{tc_inc} "
           f"[{tc_label}] {'RATED' if rated else 'casual'}", flush=True)

@@ -209,6 +209,31 @@ def my_side(white_id: Optional[str], my_id: Optional[str]) -> str:
     return "b"
 
 
+def kibitz_line(state: dict, kind: str, val: int, depth: int,
+                we_white: bool) -> Optional[str]:
+    """Spectator-chat commentary for the latest search result.
+
+    Pure decision logic (unit-testable): `state` carries prev_cp/mate_done
+    across moves and is mutated in place. Scores arrive stm-POV (ours) and
+    are reported White-POV so watchers read them like an eval bar. Quiet by
+    design: one line when a forced mate is first found (never when WE are
+    getting mated — no gloating from the loser's seat), one line per ≥150cp
+    swing; the caller adds time-throttling on top.
+    """
+    if kind == "mate":
+        if val > 0 and not state.get("mate_done"):
+            state["mate_done"] = True
+            return f"Found it — mate in {val}. 🐟"
+        return None
+    cp = val if we_white else -val
+    prev = state.get("prev_cp")
+    state["prev_cp"] = cp
+    if prev is not None and abs(cp - prev) >= 150:
+        return (f"Big swing: {prev / 100.0:+.2f} → {cp / 100.0:+.2f} "
+                f"(White POV, depth {depth})")
+    return None
+
+
 class UciEngineClient:
     """Persistent UCI subprocess for one game (keeps the engine's TT warm).
 
@@ -252,16 +277,23 @@ class UciEngineClient:
                                  start_fen=fen)
         return uci if uci and uci != "0000" else None
 
-    def last_eval(self) -> Optional[str]:
-        """Human-readable score/depth from the last search's final info line
-        (side-to-move POV, i.e. ours), or None when nothing was captured."""
+    def last_eval_data(self) -> Optional[tuple]:
+        """('cp'|'mate', value, depth) from the last search's final info line
+        (value is side-to-move POV, i.e. ours), or None when not captured."""
         toks = getattr(self._eng, "last_info", "").split()
         try:
-            depth = toks[toks.index("depth") + 1]
+            depth = int(toks[toks.index("depth") + 1])
             i = toks.index("score")
-            kind, val = toks[i + 1], int(toks[i + 2])
+            return toks[i + 1], int(toks[i + 2]), depth
         except (ValueError, IndexError):
             return None
+
+    def last_eval(self) -> Optional[str]:
+        """Human-readable score/depth from the last search, or None."""
+        data = self.last_eval_data()
+        if data is None:
+            return None
+        kind, val, depth = data
         if kind == "mate":
             whose = "for me" if val > 0 else "against me"
             return f"mate in {abs(val)} {whose} (depth {depth})"
@@ -412,6 +444,8 @@ class LichessBot:
         sess = self._http()
         state = SearchState()
         last_chat_reply = 0.0   # throttle !command replies (one per 3s)
+        kibitz = {}             # kibitz_line state (prev_cp / mate_done)
+        last_kibitz = 0.0       # spectator commentary: one line per 30s max
         # One persistent external engine per game when configured (M8): its TT
         # stays warm across our moves, exactly like the in-process SearchState.
         client = None
@@ -521,6 +555,7 @@ class LichessBot:
                         elif uci is None and client is not None:
                             self._log(f"game {game_id}: external engine gave no "
                                       f"move; falling back in-process")
+                    from_external = uci is not None
                     if uci is None:
                         # Rescue think is CAPPED when the external engine already
                         # burned its slot this move — the clock paid once; a fast
@@ -530,6 +565,18 @@ class LichessBot:
                     if uci:
                         self._log(f"game {game_id}: play {uci} ({mt}ms)")
                         self.send_move(game_id, uci)
+                        # Spectator kibitz AFTER the move is posted — chat
+                        # must never delay the clock. Only when the move came
+                        # from the external engine (a rescue move would pair
+                        # with a STALE info line from an earlier search).
+                        if from_external and client is not None:
+                            data = client.last_eval_data()
+                            if data:
+                                msg = kibitz_line(kibitz, *data,
+                                                  my_side(white_id, self.bot_id) == "w")
+                                if msg and _time.time() - last_kibitz >= 30.0:
+                                    last_kibitz = _time.time()
+                                    self.send_chat(game_id, msg, room="spectator")
         except Exception as e:  # network drop / malformed state: log & release the game
             self._log(f"game {game_id} stream error: {e!r}")
         finally:

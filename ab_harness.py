@@ -134,10 +134,15 @@ class UciEngine:
                     for a in args]
         else:
             args = shlex.split(cmd)
+        # CREATE_NO_WINDOW: when the parent has no console (detached bot,
+        # overnight tuners), a console-subsystem engine would otherwise pop
+        # a visible terminal per spawn — and a user closing it kills the
+        # engine mid-game (2026-07-10 MVvjhTmU death churn).
         self.proc = subprocess.Popen(
             args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, bufsize=1,
             cwd=_HERE,
+            creationflags=0x08000000 if os.name == "nt" else 0,
         )
         self._q: "queue.Queue[str]" = queue.Queue()
         threading.Thread(target=self._reader, daemon=True).start()
