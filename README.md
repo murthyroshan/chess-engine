@@ -88,13 +88,13 @@ Flask backend driving a single-file, dependency-free frontend:
 - Analysis is **pre-computed during your turn** (while the engine is idle) so the report
   is near-instant, with SSE progress streaming
 
-### Training (`nnue_train.py`)
+### Training (`tools/nnue_train.py`)
 Self-play data generation → from-scratch NNUE training in numpy (manual backprop + Adam).
 
 ### Tooling
 - **`ab_harness.py`** — UCI self-play A/B strength tester: pits any two engine commands
   (git revisions, NNUE vs hand-crafted, two depths) and reports score, Elo ± 95% CI, and LOS
-- **`test_yourfish.py`** — engine unit tests (board, movegen, SEE, search, …)
+- **`tests/test_yourfish.py`** — engine unit tests (board, movegen, SEE, search, …)
 - **`test_server_analysis.py`** — unit tests for the review/analysis taxonomy
 - **`SKILL.md`** — contribution rules for keeping the codebase clean and changes non-breaking
 
@@ -133,8 +133,8 @@ python yourfish.py uci --nnue weights.npy
 
 ### Generate data & train an NNUE
 ```bash
-python nnue_train.py --generate --games 200 --depth 4   # self-play -> training_data.csv
-python nnue_train.py --train --epochs 5 --batch-size 256 # -> weights.npy
+python tools/nnue_train.py --generate --games 200 --depth 4   # self-play -> training_data.csv
+python tools/nnue_train.py --train --epochs 5 --batch-size 256 # -> weights.npy
 ```
 
 ### Measure an engine change (A/B)
@@ -149,7 +149,7 @@ python ab_harness.py --games 60 --depth 4 \
 
 ### Run the tests
 ```bash
-python test_yourfish.py          # engine: prints "=== Results: N passed, 0 failed ==="
+python tests/test_yourfish.py          # engine: prints "=== Results: N passed, 0 failed ==="
 python test_server_analysis.py   # review/analysis taxonomy
 ```
 
@@ -193,9 +193,9 @@ chess-engine/
 ├── server.py               # Flask backend: game, clocks, draws, analysis pipeline
 ├── static/
 │   └── index.html          # Single-file browser frontend (board, review, graphs)
-├── nnue_train.py           # NNUE self-play data generation + training (numpy)
+├── tools/nnue_train.py     # NNUE self-play data generation + training (numpy)
 ├── ab_harness.py           # Self-play A/B strength tester (UCI, Elo + CI)
-├── test_yourfish.py        # Engine unit tests
+├── tests/test_yourfish.py  # Engine unit tests
 ├── test_server_analysis.py # Review/analysis taxonomy tests
 ├── SKILL.md                # Contribution rules
 ├── docs/screenshots/       # Images used by this README
@@ -237,7 +237,7 @@ classification taxonomy + game/phase ratings, **live pre-computed analysis**, an
 Read **`SKILL.md`** first. The short version: touch the minimum, preserve existing
 behavior, no duplication or dead code, no import-time side effects, keep concurrency
 isolated, and keep make/unmake/Zobrist/NNUE in lockstep. Every change must keep
-`python test_yourfish.py` at **"N passed, 0 failed"** — and add tests for new behavior.
+`python tests/test_yourfish.py` at **"N passed, 0 failed"** — and add tests for new behavior.
 
 ---
 

@@ -81,7 +81,7 @@ scratch/
 yourfish_base.py
 
 # ── Reference engines / tooling binaries (large, machine-specific) ──
-tools/
+# (tools/ holds tracked python utilities now; binaries stay ignored by pattern)
 stockfish*.exe
 *.nnue
 

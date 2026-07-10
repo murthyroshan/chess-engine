@@ -9,7 +9,7 @@ description: >
 # YourFish Contribution Rules
 
 These rules apply to every change in this repository (`yourfish.py`, `server.py`,
-`nnue_train.py`, `static/`, and the tests). They exist to keep the engine
+`tools/nnue_train.py`, `static/`, and the tests). They exist to keep the engine
 correct, readable, and safe to extend.
 
 ## 1. Core principle — do not disturb working code
@@ -23,7 +23,7 @@ correct, readable, and safe to extend.
 - **No drive-by rewrites.** Refactors are separate, clearly-labelled changes —
   never bundled into a feature or bug fix.
 - **Respect the public surface.** `yourfish.py` is imported by `server.py` and
-  `nnue_train.py`. Before renaming or removing any function, constant, or class,
+  `tools/nnue_train.py`. Before renaming or removing any function, constant, or class,
   search for every importer and update them together. Treat the names in those
   `from yourfish import (...)` lists as an API contract.
 
@@ -82,7 +82,7 @@ correct, readable, and safe to extend.
 
 ## 6. Tests are mandatory
 
-- **Run the suite before and after every change:** `python test_yourfish.py`.
+- **Run the suite before and after every change:** `python tests/test_yourfish.py`.
   It must print `=== Results: N passed, 0 failed ===` with **no traceback after
   it**. A trailing error means something is wrong even if counts look fine.
 - **Every bug fix gets a regression test** that fails before the fix and passes
@@ -100,7 +100,7 @@ correct, readable, and safe to extend.
 3. Is all new code free of duplication, dead code, and import-time side effects?
 4. Is shared/threaded state still correctly isolated or locked?
 5. Do make/unmake/zobrist/NNUE still agree?
-6. Does `python test_yourfish.py` pass cleanly with no trailing traceback?
+6. Does `python tests/test_yourfish.py` pass cleanly with no trailing traceback?
 7. Are new/changed behaviours covered by tests?
 
 If you cannot answer "yes" to all seven, the change is not done.
