@@ -222,7 +222,7 @@ def stage_train(minutes, epochs=200):
 
 def stage_ab(games=16, movetime=100):
     binp = os.path.join(STATE, "weights_actions.bin")
-    r = sh([sys.executable, "nnue_export.py", CKPT, binp],
+    r = sh([sys.executable, os.path.join("tools", "nnue_export.py"), CKPT, binp],
            capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(f"export failed: {(r.stderr or '')[-400:]}")
