@@ -1,0 +1,115 @@
+# SPSA eval-tuning loop — self-chaining ~5h runs (inside the 6h Actions cap).
+#
+# Lifecycle: manual start (Run workflow) -> build engine -> restore
+# spsa_state.json from the previous run's artifact (first run seeds from the
+# repo's spsa_seed.json, the 2026-07-11 local checkpoint) -> paired-game SPSA
+# chunk -> upload state -> dispatch the next run. Telegram summary per chunk.
+#
+# STOP CONTROL: set repo variable SPSA_LOOP to anything but 'on'. The current
+# run finishes its budget and does not chain.
+#
+# DEPLOYMENT: never from here. When drift stabilizes across chunks, harvest
+# state/spsa_tuned_params.txt locally and run the usual gate -> 300-game A/B
+# -> deploy pipeline against the live engine.
+#
+# CHAINING TOKEN: reuses secret NNUE_LOOP_PAT (fine-grained PAT, Actions
+# read/write on this repo) — GITHUB_TOKEN cannot start workflow runs.
+#
+# Fair-use posture: tunes THIS repository's own engine — permitted use. One
+# chained job at a time (concurrency group), no fan-out, honest naming.
+
+name: spsa-loop
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: spsa-loop
+  cancel-in-progress: false
+
+jobs:
+  tune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Loop stop-switch check
+        id: gate
+        run: |
+          if [ "${{ vars.SPSA_LOOP }}" = "on" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Notify loop stopped
+        if: steps.gate.outputs.enabled == 'false'
+        run: |
+          pip -q install requests
+          python scripts/tg_notify.py --title "⏹ SPSA LOOP OFF" \
+            "Repo variable SPSA_LOOP is not 'on' — this run exits without work and does not chain."
+
+      - name: Set up Rust
+        if: steps.gate.outputs.enabled == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        if: steps.gate.outputs.enabled == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+
+      - name: Build engine (release)
+        if: steps.gate.outputs.enabled == 'true'
+        run: cargo build --release --manifest-path engine/Cargo.toml
+
+      - name: Set up Python
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore state from previous run
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p state
+          last=$(gh run list --workflow spsa-loop.yml --status success \
+                 --limit 1 --json databaseId -q '.[0].databaseId' || true)
+          if [ -n "$last" ]; then
+            gh run download "$last" -n spsa-state -D state \
+              && echo "restored state from run $last" \
+              || echo "no artifact on run $last (first run?) — will seed from spsa_seed.json"
+          else
+            echo "no previous successful run — will seed from spsa_seed.json"
+          fi
+
+      - name: Run SPSA chunk
+        if: steps.gate.outputs.enabled == 'true'
+        run: python scripts/actions_spsa_pipeline.py --budget-min 280
+
+      - name: Upload state artifact
+        if: always() && steps.gate.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spsa-state
+          path: state/
+          retention-days: 4
+
+      - name: Chain next run
+        if: success() && steps.gate.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.NNUE_LOOP_PAT }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            python scripts/tg_notify.py --title "⚠️ SPSA LOOP NOT CHAINED" \
+              "Secret NNUE_LOOP_PAT is missing — this run finished but could not start the next one."
+            exit 0
+          fi
+          gh workflow run spsa-loop.yml --repo "$GITHUB_REPOSITORY"
+          echo "next run dispatched"

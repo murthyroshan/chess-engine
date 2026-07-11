@@ -40,9 +40,9 @@ NOREPEAT_EPOCH_MS = int(datetime.datetime(2026, 7, 7, 7, 0,
 LADDER_EPOCH_MS = int(datetime.datetime(2026, 7, 8, 2, 0,
                       tzinfo=datetime.timezone.utc).timestamp() * 1000)
 
-# Comfort-zone ladder (2026-07-09): vs <1700 we're 19-0-1, vs 1700-2000 we're
-# 4-1, but vs 2000+ we're 0-4-1. So cap challenges at 2000 (PRO_HI), drop the
-# HIGH tier entirely, and weight games toward LOW where we dominate.
+# Ladder (2026-07-11 midday, user): MEDIUM ONLY. The HIGH experiment (2000-
+# 2400) went 0-1-1 in an hour - SEE's +72 is vs our old self, not vs 2200s.
+# Outgoing capped at 2000 again; LOW stays as the dry-band fallback.
 LOW_HI, MED_HI, PRO_HI = 1700, 2000, 2000
 LOW_NEED, MED_NEED, HIGH_NEED = 60, 40, 0
 
@@ -276,14 +276,27 @@ while True:
         time.sleep(8)
         continue
 
-    # 2026-07-10 (user): hunt 1700-2000 FIRST; lower bots are the fallback
-    # (FILL) when no medium is fresh/accepting - not the main diet.
-    if med_n < MED_NEED:
+    def fresh(band_lo, band_hi):
+        # 2026-07-10: the strict never-repeat (`played`) exhausted the pool
+        # (52 of ~61 online bots faced -> FILL games vs 971s). The 90-min
+        # cooldown IS the rotation now: variety guaranteed, permanent
+        # exclusion retired. (Moved above tier pick 2026-07-11 so HIGH can
+        # be chosen by actual availability, not just quota.)
+        now_ = time.time()
+        return [p for p in pool
+                if band_lo <= p[1] < band_hi
+                and now_ - last_try.get(p[0], 0) > OPP_COOLDOWN_S
+                and now_ - last_faced.get(p[0].lower(), 0) > OPP_COOLDOWN_S]
+
+    # 2026-07-11 (user): mainly MEDIUM, but take HIGH (2000-2400) whenever a
+    # fresh candidate is actually online; LOW only as fallback. Scarcity +
+    # the 90-min cooldown keep HIGH from crowding out the medium diet.
+    if high_n < HIGH_NEED and fresh(MED_HI, PRO_HI + 1):
+        tier, lo, hi = "HIGH", MED_HI, PRO_HI + 1
+    elif med_n < MED_NEED:
         tier, lo, hi = "MEDIUM", LOW_HI, MED_HI
     elif low_n < LOW_NEED:
         tier, lo, hi = "LOW", 1000, LOW_HI
-    elif high_n < HIGH_NEED:
-        tier, lo, hi = "HIGH", MED_HI, PRO_HI
     else:
         time.sleep(15)
         continue
@@ -299,18 +312,7 @@ while True:
         last_fetch = time.time()
         continue
 
-    def fresh(band_lo, band_hi):
-        # 2026-07-10: the strict never-repeat (`played`) exhausted the pool
-        # (52 of ~61 online bots faced -> FILL games vs 971s). The 90-min
-        # cooldown IS the rotation now: variety guaranteed, permanent
-        # exclusion retired.
-        now_ = time.time()
-        return [p for p in pool
-                if band_lo <= p[1] < band_hi
-                and now_ - last_try.get(p[0], 0) > OPP_COOLDOWN_S
-                and now_ - last_faced.get(p[0].lower(), 0) > OPP_COOLDOWN_S]
-
-    mid = (lo + hi) / 2
+    mid = (lo + min(hi, PRO_HI)) / 2
     # Prefer bots that actually accept us (learned + maia seed), then rating fit.
     cands = sorted(fresh(lo, hi), key=lambda p: (_akey(p), abs(p[1] - mid)))
     fill = False

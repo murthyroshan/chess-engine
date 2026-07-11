@@ -208,43 +208,80 @@ fn order_moves(state: &SearchState, board: &mut Board, moves: Vec<Move>,
 
 // -------------------------------------------------------------- quiescence ---
 
-fn quiescence(state: &mut SearchState, board: &mut Board, mut alpha: i32, beta: i32) -> i32 {
+/// Speculative half of the 2026-07-11 qsearch rework: also try quiet checking
+/// moves at the first qsearch ply. The defensive half (proper evasions + mate
+/// scores while in check) is always on. Bundled gate was 50.5% @100g/300ms;
+/// evasions-only is being gated separately (audit: mate-walks 19 vs missed
+/// checks 6).
+const QS_QUIET_CHECKS: bool = false;
+
+fn quiescence(state: &mut SearchState, board: &mut Board, mut alpha: i32, beta: i32,
+              ply: i32, qply: i32) -> i32 {
     state.nodes += 1;
-    let stand_pat = {
-        let top = state.acc.as_ref().map(|a| a.top());
-        crate::eval::evaluate_acc(board, top, true, state.contempt)
-    } * board.side as i32;
-    if stand_pat >= beta {
-        return beta;
-    }
-    if stand_pat > alpha {
-        alpha = stand_pat;
-    }
-    let mut captures: Vec<Move> = generate_moves(board)
-        .into_iter()
-        .filter(|m| m.captured != EMPTY || m.promotion != EMPTY)
-        .collect();
-    captures.sort_by_key(|m| -mvv_lva(m));
     let side = board.side;
-    for m in captures {
-        // SEE pruning: skip captures that lose material in the exchange.
-        if m.captured != EMPTY && m.promotion == EMPTY && !m.is_en_passant
-            && static_exchange_eval(board, m) < 0
-        {
-            continue;
+    let in_check = is_in_check(board, side);
+
+    // A check must be answered: no standing pat while in check.
+    let mut stand_pat = -INF;
+    if !in_check {
+        stand_pat = {
+            let top = state.acc.as_ref().map(|a| a.top());
+            crate::eval::evaluate_acc(board, top, true, state.contempt)
+        } * board.side as i32;
+        if stand_pat >= beta {
+            return beta;
         }
-        // Delta pruning (+200 margin; promotions valued as a queen).
-        let cv = if m.captured != EMPTY { crate::eval::piece_value(m.captured).abs() } else { 900 };
-        if stand_pat + cv + 200 < alpha {
-            continue;
+        if stand_pat > alpha {
+            alpha = stand_pat;
+        }
+    }
+
+    let generated = generate_moves(board);
+    let mut quiets: Vec<Move> = Vec::new();
+    let mut moves: Vec<Move>;
+    if in_check {
+        // Every evasion candidate, not just captures — otherwise the search
+        // "stands pat" in a lost position and horizon evals of checking
+        // tactics are fantasy (the Bxa8/Qd3 collapse, 2026-07-11).
+        moves = generated;
+        moves.sort_by_key(|m| -mvv_lva(m));
+    } else {
+        let mut caps: Vec<Move> = Vec::new();
+        for m in generated {
+            if m.captured != EMPTY || m.promotion != EMPTY {
+                caps.push(m);
+            } else if qply == 0 {
+                quiets.push(m);
+            }
+        }
+        caps.sort_by_key(|m| -mvv_lva(m));
+        moves = caps;
+    }
+
+    let mut legal_found = false;
+    for m in moves {
+        let is_noisy = m.captured != EMPTY || m.promotion != EMPTY;
+        if !in_check && is_noisy {
+            // SEE pruning: skip captures that lose material in the exchange.
+            if m.captured != EMPTY && m.promotion == EMPTY && !m.is_en_passant
+                && static_exchange_eval(board, m) < 0
+            {
+                continue;
+            }
+            // Delta pruning (+200 margin; promotions valued as a queen).
+            let cv = if m.captured != EMPTY { crate::eval::piece_value(m.captured).abs() } else { 900 };
+            if stand_pat + cv + 200 < alpha {
+                continue;
+            }
         }
         let u = board.make_move(m);
         if is_in_check(board, side) {
             board.unmake_move(m, u);
             continue;
         }
+        legal_found = true;
         acc_push(state, board, m);
-        let score = -quiescence(state, board, -beta, -alpha);
+        let score = -quiescence(state, board, -beta, -alpha, ply + 1, qply + 1);
         acc_pop(state);
         board.unmake_move(m, u);
         if score >= beta {
@@ -253,6 +290,43 @@ fn quiescence(state: &mut SearchState, board: &mut Board, mut alpha: i32, beta: 
         if score > alpha {
             alpha = score;
         }
+    }
+
+    // One ply of quiet CHECKS at the horizon, so tactics whose punchline is a
+    // check are no longer invisible (Nxd7+ vs Ariels, Bxd3+ vs GeoTsi,
+    // 2026-07-11). Tried lazily AFTER captures (no cutoff yet), capped, and
+    // skipped when hopelessly below alpha — otherwise check-rich endgames
+    // (KRk: every rook slide checks) explode the qsearch tree.
+    // QS_QUIET_CHECKS=false leaves only the evasion/mate-score fix above:
+    // the 2026-07-11 full-history SF audit found walked-into-mate 19× vs
+    // missed-our-check 6×, so the defensive half carries the value.
+    if QS_QUIET_CHECKS && !in_check && qply == 0 && stand_pat + 200 >= alpha {
+        let mut checks_tried = 0;
+        for m in quiets {
+            if checks_tried >= 6 {
+                break;
+            }
+            let u = board.make_move(m);
+            if is_in_check(board, side) || !is_in_check(board, -side) {
+                board.unmake_move(m, u);
+                continue;
+            }
+            checks_tried += 1;
+            acc_push(state, board, m);
+            let score = -quiescence(state, board, -beta, -alpha, ply + 1, qply + 1);
+            acc_pop(state);
+            board.unmake_move(m, u);
+            if score >= beta {
+                return beta;
+            }
+            if score > alpha {
+                alpha = score;
+            }
+        }
+    }
+
+    if in_check && !legal_found {
+        return -(INF - ply); // checkmate reached inside quiescence
     }
     alpha
 }
@@ -291,7 +365,7 @@ fn alphabeta(
         return s;
     }
     if depth <= 0 {
-        return quiescence(state, board, alpha, beta);
+        return quiescence(state, board, alpha, beta, ply, 0);
     }
     let in_check = is_in_check(board, board.side);
     if in_check {
@@ -669,15 +743,19 @@ mod tests {
 
     #[test]
     fn single_legal_move_is_instant_under_a_deadline() {
-        // King in check with exactly one legal reply (Kxa1): a timed search
+        // King in check with exactly one legal reply (Kg1): a timed search
         // must return it immediately without deepening. A far-future deadline
         // proves the return path is the single-move fast path, not the clock.
-        let mut b = Board::from_fen("k7/8/8/8/8/8/8/rR5K w - - 0 1").unwrap();
+        // (The original position here — k7/8/8/8/8/8/8/rR5K w — did NOT match
+        // this comment: the pinned b1 rook could still slide along rank 1, so
+        // ~10 moves were legal and the test silently timed a full depth-12
+        // easy-move search instead. Fixed 2026-07-11.)
+        let mut b = Board::from_fen("k6r/8/8/8/8/8/6P1/7K w - - 0 1").unwrap();
         let mut st = SearchState::new(16);
         let tm = TimeMan::fixed_ms(60_000);
         let t0 = Instant::now();
         let m = search(&mut b, 64, &tm, &mut st).expect("the forced move");
-        assert_eq!(m.uci(), "b1a1");
+        assert_eq!(m.uci(), "h1g1");
         assert!(t0.elapsed().as_millis() < 200, "single legal move should be instant");
     }
 
