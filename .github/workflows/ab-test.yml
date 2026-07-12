@@ -1,0 +1,84 @@
+# On-demand engine A/B on the Actions runner: TEST ref vs BASE ref.
+#
+# Dispatch with a branch/sha to test (test_ref), optionally the baseline
+# (base_ref, default master), game count and movetime. The runner builds
+# both, runs the TEST build's full cargo test suite first (a failing suite
+# aborts before any games), then plays a color-paired match via
+# scripts/actions_ab_match.py and Telegrams the verdict.
+#
+# This exists so engine experiments never steal CPU from the live Lichess
+# bot on the local box (2026-07-12). Deployment stays a local, human-approved
+# step — this workflow only measures.
+name: ab-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_ref:
+        description: "Branch/sha to test"
+        required: true
+      base_ref:
+        description: "Baseline branch/sha"
+        default: "master"
+      games:
+        description: "Number of games"
+        default: "100"
+      movetime_ms:
+        description: "Movetime per move (ms)"
+        default: "300"
+      label:
+        description: "Label for the Telegram verdict"
+        default: "ab-test"
+
+concurrency:
+  group: ab-test
+  cancel-in-progress: false
+
+jobs:
+  match:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+    steps:
+      - name: Checkout TEST ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.test_ref }}
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+
+      - name: Build + full test suite (TEST)
+        run: |
+          cargo test --release --manifest-path engine/Cargo.toml
+          cargo build --release --manifest-path engine/Cargo.toml
+          cp engine/target/release/yourfish /tmp/test_yourfish
+
+      - name: Checkout BASE ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base_ref }}
+
+      - name: Build (BASE)
+        run: |
+          cargo build --release --manifest-path engine/Cargo.toml
+          cp engine/target/release/yourfish /tmp/base_yourfish
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run A/B match
+        run: |
+          python scripts/actions_ab_match.py \
+            --test-exe /tmp/test_yourfish --base-exe /tmp/base_yourfish \
+            --games "${{ inputs.games }}" --movetime "${{ inputs.movetime_ms }}" \
+            --label "${{ inputs.label }}"
