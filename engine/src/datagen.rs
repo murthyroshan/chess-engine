@@ -62,6 +62,15 @@ fn terminal_result(board: &mut Board) -> Option<i32> {
     None
 }
 
+/// Threefold-ish repetition over the game history: without this, shuffle-prone
+/// self-play games ran to the 300-ply cap and every row was stamped with the
+/// truncation result (NNUE v5 fix, 2026-07-12).
+fn is_repetition_draw(keys: &[u64], key: u64, halfmove_clock: u16) -> bool {
+    let window = halfmove_clock as usize;
+    let start = keys.len().saturating_sub(window);
+    keys[start..].iter().filter(|&&k| k == key).count() >= 2
+}
+
 const MAX_MOVES: usize = 300;
 
 fn play_game(
@@ -76,6 +85,12 @@ fn play_game(
     let mut board = Board::startpos();
     // Fresh state per game so games don't cross-contaminate TTs (Python parity).
     let mut state = SearchState::new(hash_mb);
+    // NNUE v5 (2026-07-12): labels must be CONTEMPT-FREE. Datagen used the
+    // default 50cp contempt, so every black-to-move label carried the
+    // anti-draw distortion - and inference then applied contempt AGAIN on
+    // top of a net that had already learned it (double-count). One of the
+    // four reasons v4 never beat the handcrafted eval.
+    state.contempt = 0;
 
     // Random opening plies (unlabeled) for opening/OOD diversity.
     for _ in 0..random_openings {
@@ -95,9 +110,16 @@ fn play_game(
     let mut positions: Vec<(String, i32, Option<f32>)> = Vec::with_capacity(128);
     let mut result = 0i32;
 
+    let mut decided = false;
     for _ in 0..MAX_MOVES {
         if let Some(r) = terminal_result(&mut board) {
             result = r;
+            decided = true;
+            break;
+        }
+        if is_repetition_draw(&state.reps, board.key, board.halfmove_clock) {
+            result = 0;
+            decided = true;
             break;
         }
         let fen = board.to_fen();
@@ -172,6 +194,15 @@ fn play_game(
         state.reps.push(board.key);
     }
 
+    if !decided {
+        // Hit the 300-ply cap with no terminal result: the game outcome is
+        // UNKNOWN, and stamping `0` taught the net that unresolved games are
+        // draws (NNUE v5 fix). Drop the rows whose label depends on it.
+        return positions
+            .into_iter()
+            .filter_map(|(f, s, r)| r.map(|rr| (f, s, rr)))
+            .collect();
+    }
     positions
         .into_iter()
         .map(|(f, s, r)| (f, s, r.unwrap_or(result as f32)))

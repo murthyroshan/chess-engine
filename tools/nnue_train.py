@@ -227,9 +227,18 @@ class AdamOptimizer:
     def __init__(self, lr=1e-3, beta1=0.9, beta2=0.999, eps=1e-8):
         self.lr = lr; self.beta1 = beta1; self.beta2 = beta2; self.eps = eps
         self.t = 0; self._m: dict = {}; self._v: dict = {}
+        self._first_param = None   # batch clock: see step()
 
     def step(self, name: str, grad: "np.ndarray", param: "np.ndarray") -> "np.ndarray":
-        self.t += 1
+        # The step clock must tick once per BATCH, not once per parameter: it
+        # used to be bumped on every step() call (6 parameters => 6 ticks per
+        # batch), so beta^t decayed 6x too fast and Adam's bias correction was
+        # wrong for the whole warm-up (2026-07-11 review). Tick on the first
+        # parameter of each batch instead.
+        if self._first_param is None:
+            self._first_param = name
+        if name == self._first_param:
+            self.t += 1
         if name not in self._m:
             self._m[name] = np.zeros_like(param)
             self._v[name] = np.zeros_like(param)

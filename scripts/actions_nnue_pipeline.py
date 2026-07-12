@@ -118,7 +118,7 @@ def stage_datagen(minutes, cores, meta, games_per_round=120, depth=6):
 # v4 is a PURE Stockfish-self-play bank: the lichess teacher stage is off
 # (target 0) because that DB is a material-equal bubble (94% within 2 pawns).
 TEACHER_TARGET_ROWS = 0
-GAME_TARGET_ROWS = 2_000_000
+GAME_TARGET_ROWS = 20_000_000
 # Bank history:
 #   v2 dropped mate rows (21% of v1 was +/-2000 mate clamps -> training
 #      stalled at ~600cp RMSE) and |cp| > 1000.
@@ -132,7 +132,14 @@ GAME_TARGET_ROWS = 2_000_000
 #      + random plies, SF plays out, its search score is the label). Measured
 #      distribution is realistic: ~66% within a pawn, ~1/3 imbalance tail,
 #      avg ~300cp -- the shape a competent eval must cover.
-BANK_VERSION = 4
+#   v5 (2026-07-12) SCALES THE DATA. v4's bank was capped at 2M rows and the
+#      net plateaued at ~119cp validation RMSE - an eval with 119cp of error
+#      cannot tell a pawn-up position from an equal one, so it lost every A/B
+#      (-255 to -800 Elo). Real NNUE training uses 100M-1B positions; we were
+#      feeding it ~1% of that. The architecture, the Stockfish labels and the
+#      export path were all verified sound (2026-07-11 review) - the net was
+#      simply starved. v5 keeps everything and raises the bank to 20M rows.
+BANK_VERSION = 5
 
 
 def apply_bank_version(meta):
@@ -152,12 +159,14 @@ def apply_bank_version(meta):
     meta["rows"] = 0
     meta["bank_ver"] = BANK_VERSION
     print(f"[pipe] bank version -> v{BANK_VERSION}: full rebuild, old CSV "
-          f"dropped (SF self-play only)", flush=True)
-    notify(f"bank v{BANK_VERSION}: full rebuild. Dropped the material-blind "
-           f"lichess rows AND the weak-self-play blowout rows; banking only "
-           f"realistic Stockfish self-play (target {GAME_TARGET_ROWS}, "
-           f"~300cp distribution). Checkpoint reset.",
-           title="🧹 BANK v4 — full rebuild")
+          f"dropped (10x data target)", flush=True)
+    notify(f"bank v{BANK_VERSION}: full rebuild, target {GAME_TARGET_ROWS:,} rows "
+           f"(10x the v4 cap). v4 plateaued at ~119cp val RMSE because 2M "
+           f"positions is ~1% of what NNUE needs - the net was starved, not "
+           f"broken. Same Stockfish self-play labels, same architecture, same "
+           f"verified export path. Checkpoint reset; expect several runs of "
+           f"pure datagen before training gets interesting.",
+           title="🧹 BANK v5 — 10x data rebuild")
 
 
 def stage_teacher(minutes, meta):
