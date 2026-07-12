@@ -1007,11 +1007,12 @@ def alphabeta(state,board,depth,alpha,beta,ply=0,allow_null=True,tm=None):
             if null_score>=beta: return beta
     futility=depth<=2 and not in_check and static_eval+(100 if depth==1 else 300)<alpha
     pseudo=generate_moves(board); side=board.side
-    legal_found=False; best_move_so_far=None; original_alpha=alpha
+    legal_found=False; quiet_futility_pruned=False; best_move_so_far=None; original_alpha=alpha
     ordered=order_moves(state,pseudo,tt_move,ply); moves_searched=0
     for move in ordered:
         is_quiet=move.captured==EMPTY and move.promotion==EMPTY
-        if futility and is_quiet and not is_in_check(board,side): continue
+        if futility and is_quiet and not is_in_check(board,side):
+            quiet_futility_pruned=True; continue
         make_move_v2(board,move)
         if is_in_check(board,side): unmake_move_v2(board,move); continue
         legal_found=True; moves_searched+=1
@@ -1031,7 +1032,12 @@ def alphabeta(state,board,depth,alpha,beta,ply=0,allow_null=True,tm=None):
                 _store_killer(state,move,ply)
                 state.history_table[abs(move.piece)][move.to_sq]+=depth*depth
             tt_store(state,key,depth,beta,TT_LOWER_BOUND,move); return beta
-    if not legal_found: return -(INF-ply) if in_check else 0
+    if not legal_found:
+        # All-quiet node fully skipped by futility is NOT stalemate: fail low
+        # instead of returning the draw score (2026-07-12 review fix, mirrors
+        # the same bug in the Rust port's alphabeta).
+        if quiet_futility_pruned and not in_check: return alpha
+        return -(INF-ply) if in_check else 0
     tt_store(state,key,depth,alpha,TT_EXACT if alpha>original_alpha else TT_UPPER_BOUND,best_move_so_far)
     return alpha
 
