@@ -25,7 +25,6 @@ os.chdir(_ROOT)
 from ab_harness import OPENINGS, UciEngine, _play_with_side_depths, summarize  # noqa: E402
 
 MAXMV = 200
-WORKERS = 2
 
 
 def tg(text, title=""):
@@ -51,6 +50,9 @@ def main():
     ap.add_argument("--games", type=int, default=100)
     ap.add_argument("--movetime", type=int, default=300)
     ap.add_argument("--label", default="ab-test")
+    # 1 = one game at a time - the honest setting for a THREADS test,
+    # where two concurrent games would leave the helpers no idle core.
+    ap.add_argument("--workers", type=int, default=2)
     args = ap.parse_args()
 
     def make_pair():
@@ -108,7 +110,7 @@ def main():
                 pass
 
     t0 = time.time()
-    threads = [threading.Thread(target=worker, args=(k,)) for k in range(WORKERS)]
+    threads = [threading.Thread(target=worker, args=(k,)) for k in range(args.workers)]
     for t in threads:
         t.start()
     for t in threads:

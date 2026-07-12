@@ -198,6 +198,49 @@ def tc_movetime_cap(initial_ms: Optional[int], inc_ms: Optional[int],
     return max(base, 45000, initial_ms // 25)
 
 
+# --------------------------------------------------------------- tablebase ---
+# Lichess hosts a free 7-piece Syzygy tablebase. Any position with <= 7 pieces
+# is SOLVED there: perfect play, no search required. Our endgames were the one
+# phase we kept throwing away (a won R-vs-pawn stalemated because the king
+# walked the wrong way; a rook ending lost to three bad king moves), and this
+# removes the phase from the engine's hands entirely.
+TABLEBASE_URL = "https://tablebase.lichess.ovh/standard"
+TABLEBASE_MAX_PIECES = 7
+
+
+def piece_count(fen: str) -> int:
+    """Pieces on the board, from a FEN's placement field."""
+    return sum(1 for c in fen.split()[0] if c.isalpha())
+
+
+def tablebase_move(fen: str, session=None, timeout: float = 3.0) -> Optional[str]:
+    """Perfect move from the Lichess tablebase, or None.
+
+    None on: too many pieces, any network/parse failure, or an empty answer -
+    every one of which just falls through to the engine. Best-effort by design:
+    the tablebase must never be able to cost us a move.
+    """
+    try:
+        if piece_count(fen) > TABLEBASE_MAX_PIECES:
+            return None
+        import json as _json
+        import urllib.parse
+        import urllib.request
+        url = f"{TABLEBASE_URL}?fen={urllib.parse.quote(fen)}"
+        if session is not None:                       # tests inject a fake
+            data = session(url)
+        else:
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                data = _json.loads(r.read().decode())
+        moves = data.get("moves") or []
+        if not moves:
+            return None
+        # The API returns moves already sorted best-first for the side to move.
+        return moves[0].get("uci") or None
+    except Exception:  # noqa: BLE001 - never let the tablebase break a game
+        return None
+
+
 def moves_to_board(moves_str: str, start_fen: str = STARTPOS_FEN):
     """Apply a space-separated UCI move list to a board and return it.
 
@@ -602,7 +645,17 @@ class LichessBot:
                                 except Exception as e:
                                     self._log(f"game {game_id}: engine respawn failed ({e!r})")
                                     client = None
+                            # PERFECT ENDGAMES: <= 7 pieces is solved territory.
+                            # Ask the tablebase first; it is authoritative, and a
+                            # failure of any kind falls straight through to the
+                            # engine (2026-07-12).
                             uci = None
+                            tb = tablebase_move(board.to_fen())
+                            if tb and any(str(m) == tb for m in legal_moves(board)):
+                                self._log(f"game {game_id}: tablebase move {tb} "
+                                          f"(perfect play, {piece_count(board.to_fen())} pieces)")
+                                self.send_move(game_id, tb)
+                                continue
                             external_tried = client is not None
                             if client is not None:
                                 try:

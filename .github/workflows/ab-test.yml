@@ -29,10 +29,9 @@ on:
       label:
         description: "Label for the Telegram verdict"
         default: "ab-test"
-
-concurrency:
-  group: ab-test
-  cancel-in-progress: false
+      workers:
+        description: "Concurrent games (1 for thread tests, 2 otherwise)"
+        default: "2"
 
 jobs:
   match:
@@ -80,5 +79,5 @@ jobs:
         run: |
           python scripts/actions_ab_match.py \
             --test-exe /tmp/test_yourfish --base-exe /tmp/base_yourfish \
-            --games "${{ inputs.games }}" --movetime "${{ inputs.movetime_ms }}" \
+            --games "${{ inputs.games }}" --movetime "${{ inputs.movetime_ms }}" --workers "${{ inputs.workers }}" \
             --label "${{ inputs.label }}"
