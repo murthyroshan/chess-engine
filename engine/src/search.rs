@@ -195,7 +195,7 @@ fn order_moves(state: &SearchState, board: &mut Board, moves: Vec<Move>,
     }
     cl.sort_by_key(|m| -mvv_lva(m));
     bl.sort_by_key(|m| -mvv_lva(m));
-    ql.sort_by_key(|m| -state.history[m.piece.unsigned_abs() as usize][m.to as usize]);
+    ql.sort_by_key(|m| -state.history[(m.piece + 6) as usize][m.to as usize]);
     // Python shuffles history-less root quiets for variety; we stay
     // deterministic (variety comes from opponents, determinism aids debugging).
     let mut out = tl;
@@ -268,8 +268,18 @@ fn quiescence(state: &mut SearchState, board: &mut Board, mut alpha: i32, beta: 
             {
                 continue;
             }
-            // Delta pruning (+200 margin; promotions valued as a queen).
-            let cv = if m.captured != EMPTY { crate::eval::piece_value(m.captured).abs() } else { 900 };
+            // Delta pruning (+200 margin). A capture-promotion gains BOTH the
+            // captured piece and the promotion upgrade (~queen minus pawn) —
+            // valuing it as the capture alone pruned exactly the desperate
+            // gxh8=Q resources (2026-07-11 review finding #2).
+            let mut cv = if m.captured != EMPTY {
+                crate::eval::piece_value(m.captured).abs()
+            } else {
+                0
+            };
+            if m.promotion != EMPTY {
+                cv += 800;
+            }
             if stand_pat + cv + 200 < alpha {
                 continue;
             }
@@ -410,6 +420,7 @@ fn alphabeta(
 
     let side = board.side;
     let mut legal_found = false;
+    let mut quiet_futility_pruned = false;
     let mut best_move_so_far: Option<MoveKey> = None;
     let original_alpha = alpha;
     let generated = generate_moves(board);
@@ -419,6 +430,7 @@ fn alphabeta(
     for m in ordered {
         let is_quiet = m.captured == EMPTY && m.promotion == EMPTY;
         if futility && is_quiet && !in_check {
+            quiet_futility_pruned = true;
             continue;
         }
         // SEE pruning: at shallow depth, a capture that loses material by a
@@ -470,7 +482,7 @@ fn alphabeta(
             if is_quiet {
                 let mk = move_key(&m);
                 state.store_killer(mk, ply.min(i32::MAX) as usize);
-                state.history[m.piece.unsigned_abs() as usize][m.to as usize] += depth * depth;
+                state.history[(m.piece + 6) as usize][m.to as usize] += depth * depth;
             }
             state.tt.store(key, depth, beta, TT_LOWER_BOUND, Some(move_key(&m)), ply);
             return beta;
@@ -478,6 +490,13 @@ fn alphabeta(
     }
 
     if !legal_found {
+        // Futility skipped every quiet move and nothing else was legal: that
+        // is NOT stalemate — the node is simply far below alpha. Returning the
+        // draw score here laundered a fake 0 into parents about to win
+        // material (2026-07-11 review finding #1); fail low instead.
+        if quiet_futility_pruned && !in_check {
+            return alpha;
+        }
         return if in_check { -(INF - ply) } else { 0 };
     }
     let flag = if alpha > original_alpha { TT_EXACT } else { TT_UPPER_BOUND };
