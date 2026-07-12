@@ -1,0 +1,20 @@
+# SPSA cloud checkpoint k=1507
+doubled 4
+isolated 15
+passed_4 28
+passed_5 33
+passed_6 75
+passed_7 124
+shield_pawn 5
+king_open_file 16
+king_open_file_extra 8
+katt_div 2
+katt_cap 46
+rook_open 32
+rook_seventh 18
+bishop_pair 53
+mobility 1
+tempo 0
+rook_behind_passer 1
+passed_blocker_pct 9
+knight_outpost 2

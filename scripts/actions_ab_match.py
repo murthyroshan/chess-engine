@@ -57,11 +57,17 @@ def main():
     # "bigger hash" experiment could never be measured at all.
     ap.add_argument("--test-hash", type=int, default=64)
     ap.add_argument("--base-hash", type=int, default=64)
+    # Extra CLI args per side - e.g. --test-args "--evalparams FILE" to
+    # A/B eval WEIGHTS with the same binary (no code change, no oracle
+    # churn: the oracle pins Rust-vs-Python parity, which baking tuned
+    # defaults into the source would intentionally break).
+    ap.add_argument("--test-args", default="")
+    ap.add_argument("--base-args", default="")
     args = ap.parse_args()
 
     def make_pair():
-        a = UciEngine(f'"{args.test_exe}"', "TEST")
-        b = UciEngine(f'"{args.base_exe}"', "BASE")
+        a = UciEngine(f'"{args.test_exe}" {args.test_args}'.strip(), "TEST")
+        b = UciEngine(f'"{args.base_exe}" {args.base_args}'.strip(), "BASE")
         for e, mb in ((a, args.test_hash), (b, args.base_hash)):
             e._send(f"setoption name Hash value {mb}")
             e._send("isready")

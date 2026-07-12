@@ -38,6 +38,12 @@ on:
       base_hash:
         description: "Hash MB for BASE"
         default: "64"
+      test_args:
+        description: "Extra CLI args for TEST engine"
+        default: ""
+      base_args:
+        description: "Extra CLI args for BASE engine"
+        default: ""
 
 jobs:
   match:
@@ -85,5 +91,5 @@ jobs:
         run: |
           python scripts/actions_ab_match.py \
             --test-exe /tmp/test_yourfish --base-exe /tmp/base_yourfish \
-            --games "${{ inputs.games }}" --movetime "${{ inputs.movetime_ms }}" --workers "${{ inputs.workers }}" --test-hash "${{ inputs.test_hash }}" --base-hash "${{ inputs.base_hash }}" \
+            --games "${{ inputs.games }}" --movetime "${{ inputs.movetime_ms }}" --workers "${{ inputs.workers }}" --test-hash "${{ inputs.test_hash }}" --base-hash "${{ inputs.base_hash }}" --test-args "${{ inputs.test_args }}" --base-args "${{ inputs.base_args }}" \
             --label "${{ inputs.label }}"
