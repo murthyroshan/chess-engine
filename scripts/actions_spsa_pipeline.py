@@ -151,8 +151,17 @@ def main():
 
         def one_pair(pid):
             delta = [random.choice((-1, 1)) for _ in SPEC]
-            plus = clampi([t + c * d for t, c, d in zip(theta, C, delta)])
-            minus = clampi([t - c * d for t, c, d in zip(theta, C, delta)])
+            raw_plus = [int(round(t + c * d)) for t, c, d in zip(theta, C, delta)]
+            raw_minus = [int(round(t - c * d)) for t, c, d in zip(theta, C, delta)]
+            plus = clampi(raw_plus)
+            minus = clampi(raw_minus)
+            # A clamped probe is one-sided/half-width; crediting its result at
+            # the full 2c spacing corrupts theta for at-bound params (the three
+            # zero-start terms drifted on pure artifact, 2026-07-11 review).
+            # Zero those params' gradient contribution for this pair.
+            for i in range(len(SPEC)):
+                if plus[i] != raw_plus[i] or minus[i] != raw_minus[i]:
+                    delta[i] = 0
             pf = os.path.join(STATE_DIR, f"spsa_plus_{pid}.txt")
             mf = os.path.join(STATE_DIR, f"spsa_minus_{pid}.txt")
             write_params(pf, plus)
