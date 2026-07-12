@@ -82,6 +82,15 @@ jobs:
           cargo build --release --manifest-path engine/Cargo.toml
           cp engine/target/release/yourfish /tmp/base_yourfish
 
+      # The BASE checkout above replaced the workspace, so scripts/ and the
+      # params files are whatever BASE has - not what this workflow shipped
+      # with. Restore the dispatching ref's scripts before running the match
+      # (both engines are already built and copied to /tmp).
+      - name: Restore runner scripts from the workflow ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
