@@ -32,6 +32,12 @@ on:
       workers:
         description: "Concurrent games (1 for thread tests, 2 otherwise)"
         default: "2"
+      test_hash:
+        description: "Hash MB for TEST"
+        default: "64"
+      base_hash:
+        description: "Hash MB for BASE"
+        default: "64"
 
 jobs:
   match:
@@ -79,5 +85,5 @@ jobs:
         run: |
           python scripts/actions_ab_match.py \
             --test-exe /tmp/test_yourfish --base-exe /tmp/base_yourfish \
-            --games "${{ inputs.games }}" --movetime "${{ inputs.movetime_ms }}" --workers "${{ inputs.workers }}" \
+            --games "${{ inputs.games }}" --movetime "${{ inputs.movetime_ms }}" --workers "${{ inputs.workers }}" --test-hash "${{ inputs.test_hash }}" --base-hash "${{ inputs.base_hash }}" \
             --label "${{ inputs.label }}"

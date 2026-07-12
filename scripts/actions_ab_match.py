@@ -53,13 +53,17 @@ def main():
     # 1 = one game at a time - the honest setting for a THREADS test,
     # where two concurrent games would leave the helpers no idle core.
     ap.add_argument("--workers", type=int, default=2)
+    # Per-side hash: the harness used to force 64MB on both engines, so a
+    # "bigger hash" experiment could never be measured at all.
+    ap.add_argument("--test-hash", type=int, default=64)
+    ap.add_argument("--base-hash", type=int, default=64)
     args = ap.parse_args()
 
     def make_pair():
         a = UciEngine(f'"{args.test_exe}"', "TEST")
         b = UciEngine(f'"{args.base_exe}"', "BASE")
-        for e in (a, b):
-            e._send("setoption name Hash value 64")
+        for e, mb in ((a, args.test_hash), (b, args.base_hash)):
+            e._send(f"setoption name Hash value {mb}")
             e._send("isready")
             e._wait("readyok", 10)
         return a, b
