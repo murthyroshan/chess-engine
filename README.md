@@ -2,242 +2,346 @@
 
 # ♟️ YourFish
 
-**A chess engine and full game platform — written from scratch in Python.**
+**A chess engine built from scratch — and everything around it.**
 
-No chess libraries. The core engine is pure standard library; the web app and NNUE
-trainer add only Flask and numpy. It grows from a terminal game into a Lichess-styled
-web app with a chess.com-style post-game review.
+A Rust alpha-beta search core with a hand-crafted evaluation, a from-scratch NNUE,
+a browser app with chess.com-style game review, and a bot that plays rated games on
+Lichess around **1930 blitz**. No chess libraries anywhere in the stack.
 
-[![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
-[![Engine](https://img.shields.io/badge/engine-pure%20stdlib-success.svg)](#-engine-yourfishpy)
-[![Protocol](https://img.shields.io/badge/UCI-compatible-orange.svg)](#run-as-a-uci-engine)
+[![Rust](https://img.shields.io/badge/engine-Rust%20·%20zero%20deps-orange.svg)](#-the-engine-rust)
+[![Python](https://img.shields.io/badge/app-Python%203.9%2B-blue.svg)](#-the-web-app)
+[![UCI](https://img.shields.io/badge/UCI-compatible-success.svg)](#run-it-as-a-uci-engine)
+[![Lichess](https://img.shields.io/badge/lichess-%40YourFishBot-brightgreen.svg)](https://lichess.org/@/YourFishBot)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](#-license)
-[![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](#run-the-tests)
 
 </div>
 
 ---
 
-## ✨ Highlights
+## What this is
 
-- **A real engine, from zero** — alpha-beta + iterative deepening, transposition
-  table, quiescence with Static Exchange Evaluation, null-move, LMR, futility,
-  aspiration windows, killer/history ordering, a tapered hand-crafted evaluation,
-  and an optional from-scratch **NNUE**.
-- **Plays anywhere** — terminal, any **UCI** GUI (Arena, Cutechess, Banksia), or the
-  built-in browser app.
-- **chess.com-style Game Review** — per-player accuracy, the full move-classification
-  taxonomy, estimated game & phase ratings, best-move arrows, and a coach headline.
-- **Honest about strength** — ships with `ab_harness.py`, a self-play A/B tester that
-  reports score, **Elo ± 95% CI**, and **LOS**, so every engine change is measured,
-  not guessed.
+YourFish started as a terminal chess program written in pure Python standard library.
+It is now three things that share one engine:
+
+| | |
+|---|---|
+| 🦀 **The engine** | A zero-dependency Rust UCI engine — alpha-beta, transposition table, quiescence with SEE, null-move, LMR, RFP, futility, aspiration windows, a tapered hand-crafted eval, and an optional NNUE. |
+| 🌐 **The web app** | A Flask backend and a single-file frontend: click-to-move board, clocks, eval bar, and a full chess.com-style post-game review. |
+| 🐟 **The bot** | [**@YourFishBot**](https://lichess.org/@/YourFishBot) plays real rated games on Lichess — bullet through classical — with time-control-aware thinking and in-game chat commands. |
+
+Every strength claim below was measured, not guessed: engine changes ship only after an
+A/B match reports a positive Elo lower bound. See [Measuring a change](#-measuring-a-change).
 
 ---
 
 ## 📸 Screenshots
 
-> Drop images into `docs/screenshots/` with the names below and they'll render here.
-> (They can be captured from a live `python server.py` session.)
-
 <div align="center">
 
-| Play | Game Review |
-|:---:|:---:|
-| ![Play screen](docs/screenshots/play.png) | ![Game review](docs/screenshots/review.png) |
-| Click-to-move board, eval bar, clocks, captured material | Accuracy, classifications, estimated rating |
+### Play
+Click-to-move board with legal-move dots, animated pieces, eval bar, clocks, captured material, and live FEN.
 
-| Move classifications | Evaluation graph |
-|:---:|:---:|
-| ![Classifications](docs/screenshots/classifications.png) | ![Eval graph](docs/screenshots/graph.png) |
-| Brilliant · Great · Best · … · Blunder | Turning points across the whole game |
+<img src="docs/screenshots/play.png" alt="YourFish play screen" width="900">
+
+### Game Review
+Per-player accuracy, the full move-classification taxonomy, an evaluation graph with the
+turning point marked, and an estimated game rating for both sides.
+
+<img src="docs/screenshots/review.png" alt="YourFish game review" width="900">
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**Move classifications**
+
+<img src="docs/screenshots/classifications.png" alt="Move classifications" width="100%">
+
+Brilliant · Great · Best · Excellent · Good · Book · Inaccuracy · Mistake · Miss · Blunder
+
+</td>
+<td width="50%" valign="top">
+
+**Evaluation graph**
+
+<img src="docs/screenshots/graph.png" alt="Evaluation graph" width="100%">
+
+Every move plotted, with the blunder that decided the game marked in red.
+
+</td>
+</tr>
+</table>
 
 </div>
 
 ---
 
-## 🚀 Features
-
-### Engine (`yourfish.py`)
-- **10×12 mailbox** board; full legal move generation (castling, en passant, promotion)
-- **Alpha-beta** + **iterative deepening** + **aspiration windows**
-- **Zobrist hashing** + **transposition table** (bounded, with eviction)
-- **Quiescence search** with **Static Exchange Evaluation (SEE)** pruning of losing captures
-- **Null-move pruning**, **Late Move Reductions**, **futility pruning**
-- **Killer** + **history** heuristics, **MVV-LVA** capture ordering
-- Tapered evaluation: **piece-square tables** (MG/EG), **pawn structure** (doubled,
-  isolated, backward, passed), **king safety**, **mobility**, **bishop pair**,
-  **rooks on open files**
-- **Opening book** for common 1.e4 / 1.d4 / 1.Nf3 lines
-- **Optional NNUE** evaluation (HalfKP, opt-in via `--nnue weights.npy`), with automatic
-  fallback to the hand-crafted eval
-- **UCI protocol** — drops into Arena, Cutechess, Banksia, or any UCI GUI
-- Thread-safe `SearchState` so live play and background analysis never share state
-
-### Web app (`server.py` + `static/index.html`)
-Flask backend driving a single-file, dependency-free frontend:
-- Click-to-move board with legal-move dots, last-move highlight, check glow
-- **Animated piece movement**, two-tone pieces, chess.com-green board
-- Timed play (bullet / blitz / rapid + Fischer increment), flag-on-time, captured material
-- **All draw rules** — threefold/fivefold repetition, 50/75-move, insufficient material,
-  plus human/AI draw **offers**
-- Live **eval bar** + post-match **evaluation graph**
-- **Game Review (chess.com-style):** per-player accuracy, move classifications
-  (Brilliant · Great · Best · Excellent · Good · Book · Inaccuracy · Mistake · Miss ·
-  Blunder), estimated game rating, opening/middlegame/endgame ratings, best-move arrows,
-  a coach headline, and move-by-move navigation with an Explore mode
-- Analysis is **pre-computed during your turn** (while the engine is idle) so the report
-  is near-instant, with SSE progress streaming
-
-### Training (`tools/nnue_train.py`)
-Self-play data generation → from-scratch NNUE training in numpy (manual backprop + Adam).
-
-### Tooling
-- **`ab_harness.py`** — UCI self-play A/B strength tester: pits any two engine commands
-  (git revisions, NNUE vs hand-crafted, two depths) and reports score, Elo ± 95% CI, and LOS
-- **`tests/test_yourfish.py`** — engine unit tests (board, movegen, SEE, search, …)
-- **`test_server_analysis.py`** — unit tests for the review/analysis taxonomy
-- **`SKILL.md`** — contribution rules for keeping the codebase clean and changes non-breaking
-
----
-
-## 📦 Installation
+## 🚀 Quick start
 
 ```bash
 git clone https://github.com/murthyroshan/chess-engine.git
 cd chess-engine
 ```
 
-| What you want to run | Install |
-|----------------------|---------|
-| Terminal / UCI engine | nothing (pure stdlib) |
-| Browser web app | `pip install flask flask-cors` |
-| NNUE training / `--nnue` | `pip install numpy` |
+| What you want | What you need |
+|---|---|
+| The Rust engine (UCI) | a Rust toolchain — no crates, zero runtime dependencies |
+| The browser app | `pip install flask flask-cors` |
+| NNUE training | `pip install numpy` |
+| The Lichess bot | `pip install requests` + a Lichess BOT token |
+| YourFish Lens | `pip install numpy pillow` (see [Lens](#-yourfish-lens)) |
+
+### Play in the browser
+
+```bash
+python server.py           # opens http://127.0.0.1:8765
+```
+
+### Run it as a UCI engine
+
+```bash
+cd engine && cargo build --release
+./target/release/yourfish uci
+```
+
+Drops straight into Arena, Cutechess, Banksia, or any UCI GUI. It exposes
+`Hash` (1–512 MB), `Contempt`, and `OwnBook`.
+
+Other subcommands, all useful for development:
+
+```bash
+yourfish perft 6                  # node counts — movegen correctness
+yourfish divide 5 "<fen>"         # per-root-move counts, diffable against Stockfish
+yourfish eval "<fen>"             # per-term evaluation breakdown
+yourfish bench                    # fixed node count — regression-detects search changes
+yourfish uci --nnue net.bin       # run with a trained network instead of the handcrafted eval
+```
+
+A pure-Python engine (`yourfish.py`) is still in the tree and still plays — it is the
+reference implementation the Rust port is oracle-validated against.
 
 ---
 
-## 🎮 Usage
+## 🦀 The engine (Rust)
+
+`engine/src/` — ~4,200 lines, no external crates by design.
+
+**Search**
+- Alpha-beta with iterative deepening and aspiration windows
+- Zobrist hashing into a depth-preferred transposition table with generation-based eviction and mate-ply adjustment
+- Quiescence search with **Static Exchange Evaluation** pruning, including check evasions *(+25 Elo, measured)*
+- **Null-move pruning**, **Late Move Reductions**, **futility pruning**, **reverse futility pruning** *(+50 Elo, measured)*
+- **SEE in the main search** — losing captures ordered dead-last and pruned at shallow depths
+- Move ordering: TT move → SEE → MVV-LVA → killers → history
+- Repetition and 50-move draws detected *inside* the search, not just at game level
+
+**Evaluation**
+- Tapered middlegame/endgame blend by material phase
+- Piece-square tables, pawn structure (doubled, isolated, backward, passed), king safety (pawn shield, open files), mobility, bishop pair, rooks on open files, tempo, low-material endgame knowledge
+- Every scalar is exposed through an `EvalParams` struct, loadable at runtime with `--evalparams` — this is what the SPSA tuner drives
+- Its own opening book, generated with Stockfish and pruned of gambit lines the engine handles badly
+
+**NNUE (optional)**
+- HalfKP-style feature set with incremental accumulator updates, written from scratch — no ML framework at inference
+- Trained in numpy with manual backprop and Adam (`tools/nnue_train.py`)
+- Opt-in via `--nnue`; a load failure is **fatal by design**, so a run that asked for a net can never silently fall back to the handcrafted eval and poison an A/B result
+
+**Correctness**
+The engine is validated against golden files in `oracles/`: perft node counts, per-term
+evaluation totals, tactical best-moves, and NNUE feature vectors. `cargo test` runs all of
+them. Any refactor that changes a single centipawn fails the suite.
+
+---
+
+## 🌐 The web app
+
+`server.py` + `static/index.html` — a Flask backend driving a single-file, build-free frontend.
+
+- Click-to-move board, legal-move dots, last-move highlight, check glow, animated pieces
+- Timed play (bullet / blitz / rapid + Fischer increment), flag-on-time, captured material
+- **Every draw rule**: threefold and fivefold repetition, 50- and 75-move, insufficient material, plus human and engine draw offers
+- Live eval bar, and a post-game evaluation graph
+- **Game Review**: per-player accuracy, the full classification taxonomy, opening/middlegame/endgame ratings, best-move arrows, a coach headline, and move-by-move navigation with an Explore mode
+- Analysis is **pre-computed while it's your turn** and the engine is otherwise idle, streamed over SSE — so the report is ready almost the moment the game ends
+
+Each game owns its own `SearchState` and analysis runs on a background thread; live play
+and analysis never share mutable state.
+
+### Review a game you didn't play here
+
+You can feed an outside game into the same review pipeline (`pgn_import.py`):
+
+| Source | Endpoint |
+|---|---|
+| PGN text or a `.pgn` file | `POST /api/import/pgn` |
+| A text-based PDF of a game | `POST /api/import/pdf` |
+| A single position | `POST /api/import/fen` |
+
+PDF parsing is lazy and optional — PGN and FEN import work with no extra dependency installed.
+
+### 🔍 YourFish Lens
+
+Point the engine at **any chessboard on your screen** — a website, a PDF, a video — and get a
+YourFish analysis of the position. Lens captures the region, recognises the pieces, assembles a
+FEN, and hands it to the same engine everything else uses.
 
 ```bash
-# Play in the browser (opens http://127.0.0.1:8765 automatically)
-python server.py
+# Once per board theme, with the START position on screen:
+python tools/lens_cli.py calibrate --pick     # drag a rectangle over the board
 
-# Play in the terminal
-python yourfish.py            # type moves like: e2e4
-
-# Run as a UCI engine
-python yourfish.py uci
-
-# Run the engine with a trained NNUE network
-python yourfish.py uci --nnue weights.npy
+# Any position after that — the region is remembered:
+python tools/lens_cli.py scan --side b --castling KQkq
 ```
 
-### Generate data & train an NNUE
+Calibration stores templates in `lens_profile_<name>.npz`, so day-to-day scans need no
+arguments. It's also wired into the web app (`/api/lens/calibrate`, `/api/lens/scan`).
+
+**Dependencies** — the vision stages need **numpy**. The screen grab needs **Pillow *or* mss**:
+it tries `PIL.ImageGrab` first (native on Windows) and falls back to `mss`, so either one is
+enough. The `--pick` region picker uses **tkinter** (stdlib — but on Linux that's a separate
+`python3-tk` package). All of it is imported lazily, so `--image screenshot.png` works on a
+headless box with nothing but numpy and Pillow.
+
+Recognition is template-matching against a calibrated theme; a CNN that generalises to any
+board style without calibration is still on the list.
+
+---
+
+## 🐟 Live on Lichess — [@YourFishBot](https://lichess.org/@/YourFishBot)
+
+`lichess_bot.py` runs YourFish as a Lichess BOT account over the public Bot API.
+Challenge it: **https://lichess.org/@/YourFishBot**
+
+- Streams challenges and games as NDJSON; accepts standard chess, rated or casual, bullet through classical
+- **Time-control-aware thinking**: the per-move cap is derived from the estimated game duration (~1s in bullet, `initial/25` in blitz, ~15s rapid, ~45s classical), with panic tiers that guarantee it never flags
+- Survives a dead engine process — it respawns the UCI child mid-game rather than silently degrading
+- In-game chat: `!help`, `!engine`, `!eval`, plus a greeting and a `gg`
+
 ```bash
-python tools/nnue_train.py --generate --games 200 --depth 4   # self-play -> training_data.csv
-python tools/nnue_train.py --train --epochs 5 --batch-size 256 # -> weights.npy
+export LICHESS_TOKEN=...    # a BOT-scoped token
+python lichess_bot.py --engine "engine/target/release/yourfish uci"
 ```
 
-### Measure an engine change (A/B)
+`scripts/lichess_marathon_v8.py` keeps it busy unattended: it rotates a pool of opponents in
+a target rating band, rotates time controls, mixes rated and casual challenges, and cools
+down opponents it has just played.
+
+**Where it stands:** ~1930 blitz, and it has beaten 2100+ rated opposition at both rapid and
+classical. It never resigns.
+
+---
+
+## 📊 Measuring a change
+
+Nothing ships on vibes. `ab_harness.py` pits two UCI engine commands against each other from a
+400-position opening book with colors swapped, and reports **score, Elo ± 95% CI, and LOS**.
+
 ```bash
-# Sanity: a deeper engine should win
+# Sanity check: a deeper engine should beat a shallower one
 python ab_harness.py --games 40 --depth 4 --b-depth 3
 
-# Did my change help? (keep a baseline copy of the old engine first)
-python ab_harness.py --games 60 --depth 4 \
-  --a "python yourfish.py uci" --b "python yourfish_base.py uci"
+# Did my change actually help?
+python ab_harness.py --games 300 --movetime 600 \
+  --a "engine/target_myidea/release/yourfish uci" \
+  --b "engine/target/release/yourfish uci"
 ```
 
-### Run the tests
-```bash
-python tests/test_yourfish.py          # engine: prints "=== Results: N passed, 0 failed ==="
-python test_server_analysis.py   # review/analysis taxonomy
-```
+**The rule: a change deploys only if the Elo lower bound is above zero.** That rule has killed
+as many ideas as it has shipped — late-move pruning came back at 49% and history malus at 48.7%,
+and both were reverted despite looking good for the first hundred games. Anything under ~150
+games is noise.
+
+Three GitHub Actions workflows do the heavy compute so experiments never steal CPU from the
+live bot:
+
+| Workflow | What it does |
+|---|---|
+| `ab-test.yml` | On-demand A/B of any branch against `master` — builds both, runs the test suite first, plays a color-paired match, reports the verdict |
+| `nnue-loop.yml` | Self-chaining NNUE loop: self-play datagen → resumable training chunk → A/B vs the handcrafted eval → hand off to the next run |
+| `spsa-loop.yml` | Self-chaining SPSA loop tuning the eval's positional parameters on paired games |
+
+Both loops checkpoint to artifacts, stop on a repo variable, and report to Telegram each stage.
+Neither deploys anything — deployment stays a local, human-approved step.
 
 ---
 
-## 🧠 How it works
-
-```
-                     ┌─────────────────────────────────────────┐
-   UCI GUI ──uci──▶  │              yourfish.py                 │
-   Terminal ──────▶  │  search: αβ · ID · TT · quiescence+SEE   │
-                     │  pruning: null-move · LMR · futility     │
-                     │  ordering: TT · SEE · MVV-LVA · killers  │
-                     │  eval: tapered PST + structure  │ NNUE   │
-                     └───────────────────┬─────────────────────┘
-                                         │ (shared engine)
-   Browser ◀──HTTP/SSE──┐                ▼
-                        │      ┌──────────────────────┐
-   static/index.html ◀──┴────▶ │       server.py      │
-   (board, review,            │  games · clocks · draws │
-    eval bar, graph)          │  analysis pipeline      │
-                              └──────────────────────────┘
-```
-
-- **Search → eval:** the search calls a single evaluation function; with `--nnue` that's
-  the network, otherwise the tapered hand-crafted eval. Same engine powers terminal,
-  UCI, and the web app.
-- **Web app isolation:** each game gets its own `SearchState`, and post-game analysis runs
-  on a background thread — live play and analysis never share mutable state.
-- **Near-instant review:** while it's your move and the engine is idle, the server
-  pre-computes analysis for positions already on the board, so the final report is ready
-  almost immediately.
-
----
-
-## 🗂️ File structure
+## 🗂️ Layout
 
 ```
 chess-engine/
-├── yourfish.py             # Core engine — search, eval, SEE, NNUE, UCI
-├── server.py               # Flask backend: game, clocks, draws, analysis pipeline
-├── static/
-│   └── index.html          # Single-file browser frontend (board, review, graphs)
-├── tools/nnue_train.py     # NNUE self-play data generation + training (numpy)
-├── ab_harness.py           # Self-play A/B strength tester (UCI, Elo + CI)
-├── tests/test_yourfish.py  # Engine unit tests
-├── test_server_analysis.py # Review/analysis taxonomy tests
-├── SKILL.md                # Contribution rules
-├── docs/screenshots/       # Images used by this README
+├── engine/                  # 🦀 The Rust engine — zero runtime deps
+│   ├── src/
+│   │   ├── board.rs         #    10×12 mailbox, make/unmake, Zobrist
+│   │   ├── movegen.rs       #    legal movegen (castling, en passant, promotion)
+│   │   ├── search.rs        #    αβ · ID · aspiration · null-move · LMR · RFP
+│   │   ├── eval.rs          #    tapered handcrafted eval + tunable EvalParams
+│   │   ├── see.rs           #    static exchange evaluation
+│   │   ├── nnue.rs          #    HalfKP net + incremental accumulator
+│   │   ├── tt.rs            #    transposition table
+│   │   └── uci.rs           #    UCI protocol + opening book
+│   └── tests/               #    oracle suites — perft, eval, tactics, NNUE features
 │
-│   ── Not committed (generated / private) ──
-├── weights*.npy            # NNUE weights
-├── training_data.csv       # Self-play training data
-└── yourfish_base.py        # Transient baseline copy used by A/B runs
+├── server.py                # 🌐 Flask backend: games, clocks, draws, analysis pipeline
+├── static/index.html        #    single-file frontend (board, review, eval graph)
+├── pgn_import.py            #    import a game from PGN / PDF / FEN for review
+├── lens.py                  # 🔍 Lens — screen capture → piece recognition → FEN
+│
+├── lichess_bot.py           # 🐟 Lichess Bot API client
+├── scripts/                 #    marathon challenger, CI A/B, NNUE + SPSA drivers
+│
+├── yourfish.py              # Reference Python engine (the Rust port's oracle)
+├── ab_harness.py            # A/B strength tester — Elo ± CI, LOS
+├── tools/                   # NNUE training, Lens CLI, oracle capture, benchmarks
+├── oracles/                 # Golden files the engine is validated against
+├── tests/                   # Python test suite
+├── book.txt                 # Opening book (Stockfish-generated, gambit-pruned)
+└── docs/screenshots/        # The images above
 ```
 
 ---
 
-## 🏗️ Build phases
+## 🧪 Tests
 
-| Phase | Feature | Status |
-|-------|---------|--------|
-| 1 | Foundation engine (terminal play) | ✅ Done |
-| 2 | Alpha-beta, transposition table, quiescence | ✅ Done |
-| 3 | Piece-square tables, pawn structure, king safety | ✅ Done |
-| 4 | UCI protocol, null move, LMR, opening book | ✅ Done |
-| 5 | NNUE neural-network evaluation | ✅ Done |
-| 6 | Browser UI with timers | ✅ Done |
-| 6B | All draw conditions + draw offers | ✅ Done |
-| 7 | Live eval bar + post-match graph | ✅ Done |
-| 7B | Full game review (accuracy, classifications) | ✅ Done |
-| 8 | Online multiplayer via WebSockets | ⬜ Todo |
-| 9 | YourFish Lens (screen-capture analysis) | ⬜ Todo |
-| 10 | CNN vision upgrade (any board style) | ⬜ Todo |
-| 11 | Lichess bot integration | ⬜ Todo |
+```bash
+cd engine && cargo test           # unit tests + perft/eval/tactics/NNUE oracles
+python tests/test_yourfish.py     # engine — prints "=== Results: N passed, 0 failed ==="
+python -m pytest tests/           # the rest: server, review taxonomy, bot, formats
+```
 
-Beyond the original plan: **SEE**, a **chess.com-style review** with the full
-classification taxonomy + game/phase ratings, **live pre-computed analysis**, and an
-**A/B strength-testing harness**.
+Each file in `tests/` is also runnable on its own and prints its own pass/fail summary, which
+is handy when pytest isn't available.
+
+---
+
+## 🗺️ Status
+
+| | |
+|---|---|
+| ✅ | Foundation engine, alpha-beta, TT, quiescence |
+| ✅ | Piece-square tables, pawn structure, king safety, tapered eval |
+| ✅ | UCI protocol, null-move, LMR, opening book |
+| ✅ | Browser app with clocks, all draw rules, eval bar |
+| ✅ | chess.com-style game review — accuracy, classifications, ratings |
+| ✅ | Rust port — oracle-validated against the Python reference |
+| ✅ | SEE, RFP, qsearch check evasions — each A/B-verified |
+| ✅ | Lichess bot, live and rated |
+| ✅ | Cloud A/B, NNUE, and SPSA tuning loops |
+| ✅ | Game import — review any PGN, PDF, or FEN |
+| ✅ | YourFish Lens — screen-capture board analysis (calibrated template matching) |
+| 🔬 | NNUE — trains cleanly, not yet stronger than the handcrafted eval |
+| ⬜ | Online multiplayer (WebSockets) |
+| ⬜ | Lens CNN upgrade — recognise any board style without calibration |
 
 ---
 
 ## 🤝 Contributing
 
-Read **`SKILL.md`** first. The short version: touch the minimum, preserve existing
-behavior, no duplication or dead code, no import-time side effects, keep concurrency
-isolated, and keep make/unmake/Zobrist/NNUE in lockstep. Every change must keep
-`python tests/test_yourfish.py` at **"N passed, 0 failed"** — and add tests for new behavior.
+Read **`SKILL.md`** first. The short version: touch the minimum, preserve existing behavior,
+no dead code, no import-time side effects, keep concurrency isolated, and keep
+make/unmake/Zobrist/NNUE in lockstep.
+
+Both suites must stay green, and any change that claims strength needs an A/B run with a
+positive Elo lower bound to back it up.
 
 ---
 

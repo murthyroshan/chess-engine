@@ -2170,7 +2170,7 @@ def lens_pick_route():
     import subprocess
     try:
         p = subprocess.run(
-            [sys.executable, os.path.join(_DIR, "lens_cli.py"), "pick"],
+            [sys.executable, os.path.join(_DIR, "tools", "lens_cli.py"), "pick"],
             capture_output=True, text=True, timeout=180, cwd=_DIR)
     except subprocess.TimeoutExpired:
         return jsonify({"error": "Region picker timed out."}), 408
