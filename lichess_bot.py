@@ -121,13 +121,23 @@ def clock_to_movetime(wtime_ms: int, btime_ms: int, winc_ms: int, binc_ms: int,
       remaining <= 30s   conserve   -> 800-2000ms, pace under the increment
       otherwise          base = remaining/30 + 0.7*inc, then by phase:
         moves  1-8   opening      x0.6   (book//theory: nothing to solve)
-        moves  9-30  middlegame   x1.5   (the decisive phase - SPEND here)
-        moves 31+    endgame      x1.0   (technique; long tails need reserve)
+        moves  9-45  middlegame   x1.5   (the decisive phase - SPEND here)
+        moves 46+    endgame      x1.0   (technique; long tails need reserve)
 
     Move-number weighting added 2026-07-12: vs NICE_BOT (15+10 rapid) the bot
     was +4.1 and winning at move 18, then played three shallow moves (Ng4, b4,
     Rb8) in ~10s each while sitting on 15 MINUTES of clock, and lost the win.
     Never spends more than 40% of the remaining clock on one move.
+
+    Middlegame window widened 9-30 -> 9-45 (2026-07-12 evening). Stockfish
+    traces of six straight games put EVERY decisive blunder between move 27 and
+    51 (stickshark m41 d4 -> mated; matmoi m29 Nc4 threw away +1.9; Flower-Queen
+    m38 fxe4 threw away +4.1) - i.e. just past the old boundary, where think
+    time fell off a cliff (12.0s -> 7.7s and 7.0s -> 3.4s in the two losses).
+    The engine was throttled exactly where the games are decided. There is room
+    for it: both losses ENDED with 157s and 61s unused. The budget is a fraction
+    of the REMAINING clock, so a longer 1.5x window self-tapers instead of
+    running us out - and the panic tiers above still own flag safety.
     """
     cfg = cfg or BotConfig()
     if side not in ("w", "b"):
@@ -152,7 +162,7 @@ def clock_to_movetime(wtime_ms: int, btime_ms: int, winc_ms: int, binc_ms: int,
     if move_no is not None:
         if move_no <= 8:
             budget *= 0.6
-        elif move_no <= 30:
+        elif move_no <= 45:
             budget *= 1.5
     budget -= cfg.move_overhead_ms
     # Never commit more than a fraction of what we have left.
