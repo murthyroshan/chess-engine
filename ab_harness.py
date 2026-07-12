@@ -146,10 +146,21 @@ class UciEngine:
         )
         self._q: "queue.Queue[str]" = queue.Queue()
         threading.Thread(target=self._reader, daemon=True).start()
-        self._send("uci")
-        self._wait("uciok", 15)
-        self._send("isready")
-        self._wait("readyok", 15)
+        try:
+            self._send("uci")
+            self._wait("uciok", 15)
+            self._send("isready")
+            self._wait("readyok", 15)
+        except Exception:
+            # A wedged handshake must not leak a live process: on the
+            # RAM-starved bot box each leaked engine deepens the memory
+            # pressure that wedged the spawn in the first place (2026-07-11
+            # review finding #6 - up to 4 zombies per game).
+            try:
+                self.proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
 
     def _reader(self):
         try:

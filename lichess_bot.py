@@ -107,12 +107,27 @@ def should_accept_challenge(challenge: dict, cfg: Optional[BotConfig] = None) ->
 
 def clock_to_movetime(wtime_ms: int, btime_ms: int, winc_ms: int, binc_ms: int,
                       side: str, cfg: Optional[BotConfig] = None,
-                      cap_ms: Optional[int] = None) -> int:
+                      cap_ms: Optional[int] = None,
+                      move_no: Optional[int] = None) -> int:
     """Pure time allocation: how long to think on this move, in milliseconds.
 
-    Simple, safe budgeting: spend ~1/30th of our remaining clock plus most of
-    the increment, then subtract a latency buffer and clamp. This keeps us from
-    flagging in time scrambles while still using our increment.
+    Clock tiers first (flag safety is absolute), then a PHASE-WEIGHTED budget:
+    a flat fraction of the clock spends as much on move 5 (still in book, one
+    sane developing move) as on move 20 (where the game is decided). Games are
+    lost in the middlegame, so that is where the clock should go.
+
+      remaining <=  3s   scramble   -> <=200ms, survive on the increment
+      remaining <= 12s   emergency  -> 300-800ms
+      remaining <= 30s   conserve   -> 800-2000ms, pace under the increment
+      otherwise          base = remaining/30 + 0.7*inc, then by phase:
+        moves  1-8   opening      x0.6   (book//theory: nothing to solve)
+        moves  9-30  middlegame   x1.5   (the decisive phase - SPEND here)
+        moves 31+    endgame      x1.0   (technique; long tails need reserve)
+
+    Move-number weighting added 2026-07-12: vs NICE_BOT (15+10 rapid) the bot
+    was +4.1 and winning at move 18, then played three shallow moves (Ng4, b4,
+    Rb8) in ~10s each while sitting on 15 MINUTES of clock, and lost the win.
+    Never spends more than 40% of the remaining clock on one move.
     """
     cfg = cfg or BotConfig()
     if side not in ("w", "b"):
@@ -134,9 +149,14 @@ def clock_to_movetime(wtime_ms: int, btime_ms: int, winc_ms: int, binc_ms: int,
         return int(max(800, min(2000, inc * 0.8 + remaining / 60.0
                                  - cfg.move_overhead_ms)))
     budget = remaining / 30.0 + 0.7 * inc
+    if move_no is not None:
+        if move_no <= 8:
+            budget *= 0.6
+        elif move_no <= 30:
+            budget *= 1.5
     budget -= cfg.move_overhead_ms
     # Never commit more than a fraction of what we have left.
-    budget = min(budget, remaining * 0.5)
+    budget = min(budget, remaining * 0.4)
     cap = cap_ms if cap_ms is not None else cfg.max_movetime_ms
     budget = max(cfg.min_movetime_ms, min(cap, budget))
     return int(budget)
@@ -164,9 +184,18 @@ def tc_movetime_cap(initial_ms: Optional[int], inc_ms: Optional[int],
                              # ~initial/25 gives ~12s at 5+3, and clock_to_movetime's
                              # remaining/30 taper + panic tiers keep it flag-safe.
         return max(base, initial_ms // 25)
-    if est < 1500:           # rapid — go deeper
-        return max(base, 15000)
-    return max(base, 45000)  # classical — deepest
+    if est < 1500:           # rapid — go deeper. A FLAT 15s cap throttled the
+                             # engine to blitz depth in a rapid game: vs
+                             # NICE_BOT (2026-07-12, 15+10) we sat on 15:00 of
+                             # clock, spent ~10s/move, and threw away a +4.1
+                             # winning position with three shallow moves while
+                             # the clock REBUILT on the increment. Scale with
+                             # the TC (initial/30 ≈ the budget formula itself);
+                             # the remaining/30 taper + panic tiers still keep
+                             # it flag-safe.
+        return max(base, 15000, initial_ms // 30)
+    # classical — deepest
+    return max(base, 45000, initial_ms // 25)
 
 
 def moves_to_board(moves_str: str, start_fen: str = STARTPOS_FEN):
@@ -349,18 +378,18 @@ class LichessBot:
     def upgrade_account(self) -> bool:
         """Irreversibly upgrade this (fresh, gameless) account to a BOT account.
         One-time setup; safe to re-run (Lichess returns an error if already a bot)."""
-        r = self._http().post(f"{LICHESS_API}/api/bot/account/upgrade")
+        r = self._http().post(f"{LICHESS_API}/api/bot/account/upgrade", timeout=(10, 15))
         ok = self._ok(r)
         self._log("account upgrade: " + ("OK — now a BOT account" if ok
                   else f"FAILED ({getattr(r,'status_code','?')}: {str(getattr(r,'text',''))[:200]})"))
         return ok
 
     def accept_challenge(self, challenge_id: str) -> None:
-        self._http().post(f"{LICHESS_API}/api/challenge/{challenge_id}/accept")
+        self._http().post(f"{LICHESS_API}/api/challenge/{challenge_id}/accept", timeout=(10, 15))
         self._log(f"accepted challenge {challenge_id}")
 
     def decline_challenge(self, challenge_id: str) -> None:
-        self._http().post(f"{LICHESS_API}/api/challenge/{challenge_id}/decline")
+        self._http().post(f"{LICHESS_API}/api/challenge/{challenge_id}/decline", timeout=(10, 15))
         self._log(f"declined challenge {challenge_id}")
 
     def send_chat(self, game_id: str, text: str, room: str = "player") -> None:
@@ -368,7 +397,7 @@ class LichessBot:
         able to disturb play, so every failure is swallowed after a log."""
         try:
             self._http().post(f"{LICHESS_API}/api/bot/game/{game_id}/chat",
-                              data={"room": room, "text": text})
+                              data={"room": room, "text": text}, timeout=(10, 15))
         except Exception as e:  # noqa: BLE001 - cosmetic feature
             self._log(f"game {game_id}: chat failed ({e!r})")
 
@@ -395,8 +424,18 @@ class LichessBot:
         data = {"rated": "true" if rated else "false",
                 "clock.limit": clock_limit, "clock.increment": clock_increment,
                 "color": color, "variant": variant}
-        r = self._http().post(f"{LICHESS_API}/api/challenge/{username}", data=data)
+        r = self._http().post(f"{LICHESS_API}/api/challenge/{username}", data=data,
+                              timeout=(10, 15))
         ok = self._ok(r)
+        # Remember the challenge id so a driver can CANCEL an unaccepted
+        # challenge instead of abandoning it: an orphaned challenge accepted
+        # minutes later stacks a second concurrent game past the hardware cap
+        # (2026-07-11, two games at once; review finding #1).
+        try:
+            body = r.json() or {}
+            self.last_challenge_id = body.get("id") or (body.get("challenge") or {}).get("id")
+        except Exception:  # noqa: BLE001
+            self.last_challenge_id = None
         # Drivers need to tell "target is quota-capped" (400) from "WE are
         # rate-limited" (429) — the latter demands a long back-off.
         self.last_challenge_status = getattr(r, "status_code", 0)
@@ -406,29 +445,45 @@ class LichessBot:
                      f"{str(getattr(r,'text',''))[:150]}"))
         return ok
 
+    def cancel_challenge(self, challenge_id: str) -> None:
+        """Cancel our own unaccepted outgoing challenge (best-effort)."""
+        try:
+            self._http().post(f"{LICHESS_API}/api/challenge/{challenge_id}/cancel",
+                              timeout=(10, 15))
+            self._log(f"cancelled unaccepted challenge {challenge_id}")
+        except Exception as e:  # noqa: BLE001
+            self._log(f"cancel challenge {challenge_id} failed ({e!r})")
+
     def send_move(self, game_id: str, uci: str) -> None:
-        # One retry on TRANSIENT failures (network blip, 429, 5xx): a dropped
-        # POST silently becomes a time loss. Hard rejections (illegal/4xx)
-        # are not retried — the game state moved on.
+        # Retry TRANSIENT failures until the move lands (network blip, 429,
+        # 5xx): giving up after two attempts lost E6ntJoTE on time 2026-07-12
+        # with the winning move in hand (two SSL errors, then silence while
+        # the clock ran out). Hard rejections (4xx) still stop immediately —
+        # the game state moved on. Every attempt is time-bounded so a
+        # black-holed connection cannot hang the worker (review finding #3).
         import time as _time
-        for attempt in (1, 2):
+        attempt = 0
+        while attempt < 30:                     # ~2 min of trying, max
+            attempt += 1
             try:
-                r = self._http().post(f"{LICHESS_API}/api/bot/game/{game_id}/move/{uci}")
+                r = self._http().post(
+                    f"{LICHESS_API}/api/bot/game/{game_id}/move/{uci}",
+                    timeout=(10, 15))
             except Exception as e:  # noqa: BLE001 - network layer
                 self._log(f"move {uci} POST failed ({e!r}), attempt {attempt}")
-                if attempt == 1:
-                    _time.sleep(1.0)
-                    continue
-                return
+                _time.sleep(min(1.0 + 0.5 * attempt, 5.0))
+                continue
             if self._ok(r):
                 return
             code = getattr(r, "status_code", 0)
-            if attempt == 1 and (code == 429 or code >= 500):
-                _time.sleep(1.2)
+            if code == 429 or code >= 500:
+                self._log(f"move {uci} got {code}, attempt {attempt}")
+                _time.sleep(2.0 if code == 429 else 1.2)
                 continue
             self._log(f"move {uci} rejected in {game_id}: "
                       f"{code} {str(getattr(r,'text',''))[:120]}")
             return
+        self._log(f"move {uci} in {game_id}: gave up after {attempt} attempts")
 
     def play_game(self, game_id: str) -> None:
         """Stream one game and answer with engine moves until it ends.
@@ -464,121 +519,150 @@ class LichessBot:
         white_id = None
         start_fen = STARTPOS_FEN
         move_cap_ms = self.cfg.max_movetime_ms   # TC-aware; set on gameFull
+        game_over = False
+        stream_drops = 0
         try:
-            with sess.get(url, stream=True) as resp:
-                for raw in resp.iter_lines():
-                    if not raw:
-                        continue
-                    event = json.loads(raw)
-                    etype = event.get("type")
-                    if etype == "gameFull":
-                        white_id = ((event.get("white") or {}).get("id"))
-                        ifen = event.get("initialFen") or "startpos"
-                        start_fen = STARTPOS_FEN if ifen == "startpos" else ifen
-                        gs = event.get("state", {})
-                        clk = event.get("clock") or {}
-                        move_cap_ms = tc_movetime_cap(clk.get("initial"),
-                                                      clk.get("increment"),
-                                                      self.cfg)
-                        self._log(f"game {game_id}: we are "
-                                  f"{'White' if my_side(white_id, self.bot_id)=='w' else 'Black'}"
-                                  f" ({event.get('speed','?')}, think cap {move_cap_ms}ms)")
-                        if not greeted:
-                            greeted = True
-                            self.send_chat(game_id,
-                                           "Hi! YourFish here — a handcrafted "
-                                           "Rust engine. Good luck, have fun! 🐟")
-                    elif etype == "gameState":
-                        gs = event
-                    elif etype == "chatLine":
-                        # Opponent/spectator !commands. Never answer our own
-                        # messages, and at most one reply per 3s so a chat
-                        # storm can never eat API budget mid-game.
-                        if ((event.get("username") or "").lower()
-                                != (self.bot_id or "").lower()
-                                and _time.time() - last_chat_reply >= 3.0):
-                            reply = self.chat_command_reply(
-                                event.get("text", ""), client)
-                            if reply:
-                                last_chat_reply = _time.time()
-                                self.send_chat(game_id, reply,
-                                               room=event.get("room") or "player")
-                        continue
-                    else:  # opponentGone, etc.
-                        continue
-                    status = gs.get("status", "started")
-                    if status not in ("started", "created"):
-                        self._log(f"game {game_id} ended: {status}")
-                        self.send_chat(game_id, "Good game, thanks! 🐟")
-                        break
-                    board = moves_to_board(gs.get("moves", ""), start_fen)
-                    side = "w" if board.side == 1 else "b"
-                    if my_side(white_id, self.bot_id) != side:
-                        continue                              # not our turn
-                    if not legal_moves(board):
-                        break
-                    mt = clock_to_movetime(gs.get("wtime", 0), gs.get("btime", 0),
-                                           gs.get("winc", 0), gs.get("binc", 0),
-                                           side, self.cfg, move_cap_ms)
-                    # Invariant: our turn ALWAYS produces a move. Every external
-                    # failure mode (dead process, timeout/no bestmove, illegal
-                    # move) degrades to the in-process engine instead of
-                    # silently skipping the turn and flagging.
-                    # A DEAD external engine is retried on later moves (max 3
-                    # respawns/game) rather than abandoned: a transient spawn
-                    # failure (memory pressure, 2026-07-10 GBtdpvYY) must not
-                    # demote us to the weak in-process engine for 40 moves.
-                    if client is None and self.cfg.engine_cmd and engine_respawns < 3:
-                        engine_respawns += 1
-                        try:
-                            client = UciEngineClient(self.cfg.engine_cmd)
-                            self._log(f"game {game_id}: external engine respawned "
-                                      f"(attempt {engine_respawns}/3)")
-                        except Exception as e:
-                            self._log(f"game {game_id}: engine respawn failed ({e!r})")
-                            client = None
-                    uci = None
-                    external_tried = client is not None
-                    if client is not None:
-                        try:
-                            uci = client.bestmove(start_fen, gs.get("moves", ""), mt)
-                        except Exception as e:
-                            self._log(f"game {game_id}: external engine died "
-                                      f"({e!r}); in-process engine takes over")
-                            client.quit()
-                            client = None
-                        # Referee: never trust an external move blindly.
-                        if uci and not any(str(m) == uci for m in legal_moves(board)):
-                            self._log(f"game {game_id}: external engine gave "
-                                      f"illegal {uci!r}?! falling back in-process")
+            while not game_over:
+                try:
+                    with sess.get(url, stream=True, timeout=(15, 60)) as resp:
+                        for raw in resp.iter_lines():
+                            if not raw:
+                                continue
+                            event = json.loads(raw)
+                            etype = event.get("type")
+                            if etype == "gameFull":
+                                white_id = ((event.get("white") or {}).get("id"))
+                                ifen = event.get("initialFen") or "startpos"
+                                start_fen = STARTPOS_FEN if ifen == "startpos" else ifen
+                                gs = event.get("state", {})
+                                clk = event.get("clock") or {}
+                                move_cap_ms = tc_movetime_cap(clk.get("initial"),
+                                                              clk.get("increment"),
+                                                              self.cfg)
+                                self._log(f"game {game_id}: we are "
+                                          f"{'White' if my_side(white_id, self.bot_id)=='w' else 'Black'}"
+                                          f" ({event.get('speed','?')}, think cap {move_cap_ms}ms)")
+                                if not greeted:
+                                    greeted = True
+                                    self.send_chat(game_id,
+                                                   "Hi! YourFish here — a handcrafted "
+                                                   "Rust engine. Good luck, have fun! 🐟")
+                            elif etype == "gameState":
+                                gs = event
+                            elif etype == "chatLine":
+                                # Opponent/spectator !commands. Never answer our own
+                                # messages, and at most one reply per 3s so a chat
+                                # storm can never eat API budget mid-game.
+                                if ((event.get("username") or "").lower()
+                                        != (self.bot_id or "").lower()
+                                        and _time.time() - last_chat_reply >= 3.0):
+                                    reply = self.chat_command_reply(
+                                        event.get("text", ""), client)
+                                    if reply:
+                                        last_chat_reply = _time.time()
+                                        self.send_chat(game_id, reply,
+                                                       room=event.get("room") or "player")
+                                continue
+                            else:  # opponentGone, etc.
+                                continue
+                            status = gs.get("status", "started")
+                            if status not in ("started", "created"):
+                                self._log(f"game {game_id} ended: {status}")
+                                self.send_chat(game_id, "Good game, thanks! 🐟")
+                                game_over = True
+                                break
+                            board = moves_to_board(gs.get("moves", ""), start_fen)
+                            side = "w" if board.side == 1 else "b"
+                            if my_side(white_id, self.bot_id) != side:
+                                continue                              # not our turn
+                            if not legal_moves(board):
+                                game_over = True
+                                break
+                            # Move number drives the phase weighting (opening
+                            # cheap, middlegame expensive): plies played // 2.
+                            move_no = len((gs.get("moves") or "").split()) // 2 + 1
+                            mt = clock_to_movetime(gs.get("wtime", 0), gs.get("btime", 0),
+                                                   gs.get("winc", 0), gs.get("binc", 0),
+                                                   side, self.cfg, move_cap_ms,
+                                                   move_no=move_no)
+                            # Invariant: our turn ALWAYS produces a move. Every external
+                            # failure mode (dead process, timeout/no bestmove, illegal
+                            # move) degrades to the in-process engine instead of
+                            # silently skipping the turn and flagging.
+                            # A DEAD external engine is retried on later moves (max 3
+                            # respawns/game) rather than abandoned: a transient spawn
+                            # failure (memory pressure, 2026-07-10 GBtdpvYY) must not
+                            # demote us to the weak in-process engine for 40 moves.
+                            if client is None and self.cfg.engine_cmd and engine_respawns < 3:
+                                engine_respawns += 1
+                                try:
+                                    client = UciEngineClient(self.cfg.engine_cmd)
+                                    self._log(f"game {game_id}: external engine respawned "
+                                              f"(attempt {engine_respawns}/3)")
+                                except Exception as e:
+                                    self._log(f"game {game_id}: engine respawn failed ({e!r})")
+                                    client = None
                             uci = None
-                        elif uci is None and client is not None:
-                            self._log(f"game {game_id}: external engine gave no "
-                                      f"move; falling back in-process")
-                    from_external = uci is not None
-                    if uci is None:
-                        # Rescue think is CAPPED when the external engine already
-                        # burned its slot this move — the clock paid once; a fast
-                        # sane move now beats a deep one 8s later.
-                        rescue_mt = min(mt, 2000) if external_tried else mt
-                        uci = pick_move_uci(board, rescue_mt, self.cfg, state=state)
-                    if uci:
-                        self._log(f"game {game_id}: play {uci} ({mt}ms)")
-                        self.send_move(game_id, uci)
-                        # Spectator kibitz AFTER the move is posted — chat
-                        # must never delay the clock. Only when the move came
-                        # from the external engine (a rescue move would pair
-                        # with a STALE info line from an earlier search).
-                        if from_external and client is not None:
-                            data = client.last_eval_data()
-                            if data:
-                                msg = kibitz_line(kibitz, *data,
-                                                  my_side(white_id, self.bot_id) == "w")
-                                if msg and _time.time() - last_kibitz >= 30.0:
-                                    last_kibitz = _time.time()
-                                    self.send_chat(game_id, msg, room="spectator")
-        except Exception as e:  # network drop / malformed state: log & release the game
-            self._log(f"game {game_id} stream error: {e!r}")
+                            external_tried = client is not None
+                            if client is not None:
+                                try:
+                                    uci = client.bestmove(start_fen, gs.get("moves", ""), mt)
+                                except Exception as e:
+                                    self._log(f"game {game_id}: external engine died "
+                                              f"({e!r}); in-process engine takes over")
+                                    client.quit()
+                                    client = None
+                                # Referee: never trust an external move blindly.
+                                if uci and not any(str(m) == uci for m in legal_moves(board)):
+                                    self._log(f"game {game_id}: external engine gave "
+                                              f"illegal {uci!r}?! falling back in-process")
+                                    uci = None
+                                elif uci is None and client is not None:
+                                    self._log(f"game {game_id}: external engine gave no "
+                                              f"move; falling back in-process")
+                            from_external = uci is not None
+                            if uci is None:
+                                # Rescue think is CAPPED when the external engine already
+                                # burned its slot this move — the clock paid once; a fast
+                                # sane move now beats a deep one 8s later.
+                                rescue_mt = min(mt, 2000) if external_tried else mt
+                                uci = pick_move_uci(board, rescue_mt, self.cfg, state=state)
+                            if uci:
+                                self._log(f"game {game_id}: play {uci} ({mt}ms)")
+                                self.send_move(game_id, uci)
+                                # Spectator kibitz AFTER the move is posted — chat
+                                # must never delay the clock. Only when the move came
+                                # from the external engine (a rescue move would pair
+                                # with a STALE info line from an earlier search).
+                                if from_external and client is not None:
+                                    data = client.last_eval_data()
+                                    if data:
+                                        msg = kibitz_line(kibitz, *data,
+                                                          my_side(white_id, self.bot_id) == "w")
+                                        if msg and _time.time() - last_kibitz >= 30.0:
+                                            last_kibitz = _time.time()
+                                            self.send_chat(game_id, msg, room="spectator")
+                except Exception as e:
+                    # Network drop / malformed line mid-game. The old code
+                    # released the game here and the clock ran out (review
+                    # finding #1); now we reconnect - lichess replays gameFull
+                    # so the loop resumes exactly where the game stands.
+                    stream_drops += 1
+                    self._log(f"game {game_id} stream error ({e!r}); "
+                              f"reconnect {stream_drops}/10")
+                    if stream_drops >= 10:
+                        break
+                    _time.sleep(min(2.0 * stream_drops, 10.0))
+                    continue
+                if not game_over:
+                    # Stream closed cleanly but the game is still running:
+                    # half-open drop - reconnect.
+                    stream_drops += 1
+                    if stream_drops >= 10:
+                        self._log(f"game {game_id}: stream closed "
+                                  f"{stream_drops}x - giving up")
+                        break
+                    _time.sleep(1.0)
         finally:
             if client is not None:
                 client.quit()
@@ -619,10 +703,18 @@ class LichessBot:
         import json
         import time
         sess = self._http()
-        try:
-            self.bot_id = (sess.get(f"{LICHESS_API}/api/account").json() or {}).get("id")
-        except Exception:
-            self.bot_id = None
+        # The bot is useless without its identity: my_side() treats an unknown
+        # id as "we are Black", so a swallowed startup failure made the bot
+        # skip every turn as White (review finding #2). Retry until it works.
+        self.bot_id = None
+        while not self.bot_id:
+            try:
+                self.bot_id = (sess.get(f"{LICHESS_API}/api/account",
+                                        timeout=(10, 15)).json() or {}).get("id")
+            except Exception as e:  # noqa: BLE001
+                self._log(f"account fetch failed ({e!r}); retrying in 5s")
+            if not self.bot_id:
+                time.sleep(5)
         self._log(f"connected as '{self.bot_id}' — waiting for challenges "
                   f"(rated={self.cfg.accept_rated}, casual={self.cfg.accept_casual})")
         backoff = 1

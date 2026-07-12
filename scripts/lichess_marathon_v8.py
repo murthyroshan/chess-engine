@@ -35,16 +35,33 @@ OPP_COOLDOWN_S = 5400   # 90 min: rotate through the whole pool before repeating
                         # a bot (avoids re-hitting daily-capped opponents)
 NOREPEAT_EPOCH_MS = int(datetime.datetime(2026, 7, 7, 7, 0,
                         tzinfo=datetime.timezone.utc).timestamp() * 1000)
-# 02:00 UTC today (~07:30 IST): starts today's 30/40/30 ladder just before
-# the first game of the day (the AshNostromo loss counts as MEDIUM 1/40).
-LADDER_EPOCH_MS = int(datetime.datetime(2026, 7, 8, 2, 0,
-                      tzinfo=datetime.timezone.utc).timestamp() * 1000)
+
+
+_LAUNCH_EPOCH_MS = int(time.time() * 1000)
+
+
+def _ladder_epoch_ms():
+    """Tier quotas count games played SINCE THIS LAUNCH (fresh session start).
+
+    History: the epoch was a HARDCODED date (2026-07-08 02:00) despite claiming
+    'today', so after four days the counters read 60/60 and 40/40, and the
+    marathon declared DAY TARGET REACHED and retired a healthy bot mid-morning
+    (2026-07-12; review finding #6). A rolling 24h window fixed the staleness,
+    but still carried last night's games into today's quota (med opened at
+    22/60). User wants each session to start from zero, so the epoch is the
+    process launch. MAX_GAMES_24H (100) still guards the true 24h volume, so
+    restarting cannot spam lichess.
+    """
+    return _LAUNCH_EPOCH_MS
 
 # Ladder (2026-07-11 midday, user): MEDIUM ONLY. The HIGH experiment (2000-
 # 2400) went 0-1-1 in an hour - SEE's +72 is vs our old self, not vs 2200s.
 # Outgoing capped at 2000 again; LOW stays as the dry-band fallback.
 LOW_HI, MED_HI, PRO_HI = 1700, 2000, 2000
-LOW_NEED, MED_NEED, HIGH_NEED = 60, 40, 0
+# 2026-07-12 (user): warm up on 10 LOW games first ("for confidence"), then
+# MEDIUM is the diet (60/session). Tier order below checks LOW first until its
+# quota is met, then switches to MEDIUM for the rest of the session.
+LOW_NEED, MED_NEED, HIGH_NEED = 10, 60, 0
 
 # Outgoing-challenge time-control rotation: the bot now SENDS rapid and
 # classical too, not just blitz. Weighted toward blitz (most games per hour);
@@ -89,7 +106,7 @@ def fetch_history():
             created = g.get("createdAt", 0)
             if created >= day_ago_ms:
                 total24 += 1
-            if created >= LADDER_EPOCH_MS:
+            if created >= _ladder_epoch_ms():
                 oppr = opp.get("rating") or 0
                 if oppr < LOW_HI:
                     low += 1
@@ -160,25 +177,30 @@ _orig_accept = lb.should_accept_challenge
 
 
 def _cooldown_accept(challenge, cfg=None):
-    """Incoming challenges honour the per-opponent rotation cooldown — EXCEPT
-    rated challenges from 1800+ peers (2026-07-10, user call): those are the
-    rating-relevant games we're starving for, while the farm-loop rematches
-    the cooldown exists to stop were casual/weak-rated."""
+    """Incoming challenges honour the SAME rating band we hunt in, plus the
+    per-opponent rotation cooldown.
+
+    2026-07-12 (user): an old rule accepted any rated challenge from an 1800+
+    peer "cooldown bypassed" - written during the challenge drought, when any
+    rated game was welcome. It let neryba (2328) in during a LOW warm-up
+    session, against the ladder the user asked for. Incoming is now capped at
+    PRO_HI like outgoing: we choose our opponents, they don't choose us.
+    """
     try:
         challenger = challenge.get("challenger") or {}
         cid = (challenger.get("id") or "").lower()
-        peer_rated = (bool(challenge.get("rated"))
-                      and (challenger.get("rating") or 0) >= 1800)
-        if cid and not peer_rated:
+        crating = challenger.get("rating") or 0
+        if cid and crating > PRO_HI:
+            print(f"[marathon] declining incoming {cid} ({crating}): above our "
+                  f"band (cap {PRO_HI})", flush=True)
+            return False
+        if cid:
             since = time.time() - last_faced.get(cid, 0)
             if since < OPP_COOLDOWN_S:
                 print(f"[marathon] declining incoming {cid}: faced them "
                       f"{since / 60:.0f}min ago (rotation cooldown "
                       f"{OPP_COOLDOWN_S // 60}min)", flush=True)
                 return False
-        elif cid and peer_rated:
-            print(f"[marathon] incoming RATED peer {cid} "
-                  f"({challenger.get('rating')}) - cooldown bypassed", flush=True)
     except Exception:
         pass
     ok = _orig_accept(challenge, cfg)
@@ -291,12 +313,14 @@ while True:
     # 2026-07-11 (user): mainly MEDIUM, but take HIGH (2000-2400) whenever a
     # fresh candidate is actually online; LOW only as fallback. Scarcity +
     # the 90-min cooldown keep HIGH from crowding out the medium diet.
+    # 2026-07-12 (user): WARM-UP FIRST - the session opens on LOW (10 games,
+    # "for confidence"), then switches to MEDIUM for the rest.
     if high_n < HIGH_NEED and fresh(MED_HI, PRO_HI + 1):
         tier, lo, hi = "HIGH", MED_HI, PRO_HI + 1
-    elif med_n < MED_NEED:
-        tier, lo, hi = "MEDIUM", LOW_HI, MED_HI
     elif low_n < LOW_NEED:
         tier, lo, hi = "LOW", 1000, LOW_HI
+    elif med_n < MED_NEED:
+        tier, lo, hi = "MEDIUM", LOW_HI, MED_HI
     else:
         time.sleep(15)
         continue
@@ -315,6 +339,20 @@ while True:
     mid = (lo + min(hi, PRO_HI)) / 2
     # Prefer bots that actually accept us (learned + maia seed), then rating fit.
     cands = sorted(fresh(lo, hi), key=lambda p: (_akey(p), abs(p[1] - mid)))
+    # 2026-07-11 (user): exploration picks - bots we have never faced or
+    # challenged try first, so the pool keeps widening instead of cycling the
+    # same proven accepters every cooldown lap.
+    # 2026-07-12 (user): "even try new bots, not the same ones every day" -
+    # flipped from 1-in-3 to 2-of-3 exploration; every 3rd challenge still
+    # goes to a proven accepter so game flow never dries up on decliners.
+    if challenge_n % 3 != 2 and cands:
+        never = [p for p in cands
+                 if p[0].lower() not in accept_score
+                 and p[0].lower() not in last_faced]
+        if never:
+            print(f"[marathon] exploration pick: {never[0][0]} ({never[0][1]})",
+                  flush=True)
+            cands = never + [p for p in cands if p not in never]
     fill = False
     if not cands:                     # band dry -> FILL from anyone eligible
         cands = sorted(fresh(800, hi), key=lambda p: (_akey(p), -p[1]))
@@ -339,7 +377,11 @@ while True:
     # rating still moves when a reliable bot is available/uncapped.
     # 2026-07-10 (user): rapid/classical go RATED always (build real ratings
     # there); blitz keeps the accept-friendly 1-in-3 rated mix.
-    rated = tc_label != "blitz" or (challenge_n % 3 == 2)
+    # 2026-07-12 (user): "try going for rated - most matches I see are casual".
+    # Everything RATED by default; a bot that has repeatedly declined us
+    # (accept_score <= -2) gets a casual offer instead, since casual is what
+    # the accept-shy ones actually take (the 2026-07-10 supply fix).
+    rated = tc_label != "blitz" or accept_score.get(name.lower(), 0) > -2
     challenge_n += 1
     print(f"[marathon] challenge {name} ({rating}) @ {tc_lim // 60}+{tc_inc} "
           f"[{tc_label}] {'RATED' if rated else 'casual'}", flush=True)
@@ -381,6 +423,12 @@ while True:
     if not accepted:
         print(f"[marathon] {name} did not accept (score now {accept_score[_k]})",
               flush=True)
+        # CANCEL the orphaned challenge: lichess keeps it alive indefinitely,
+        # and a minutes-late accept stacks a second concurrent game past the
+        # hardware cap (2026-07-11, two games at once; review finding #1).
+        _cid = getattr(bot, "last_challenge_id", None)
+        if _cid:
+            bot.cancel_challenge(_cid)
         time.sleep(CHALLENGE_CADENCE_S)   # unaccepted: polite pause
 
 print(f"[marathon] ENDED {datetime.datetime.now():%H:%M:%S} 24h={total24}",
