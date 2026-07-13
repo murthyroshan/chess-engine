@@ -181,6 +181,18 @@ def worker(wid, sf_exe, play_depth, rows_q, stop, rand_open_plies=6):
                     break
                 score = max(-2000, min(2000, cp))
                 cp_white = score * side
+                # KNOWN DEFECT (2026-07-13), left in place deliberately: this
+                # `result` is derived from `score`, so it is NOT a game outcome.
+                # The trainer's target folds it in as 0.4*result*stm_sign*600,
+                # which collapses to  0.6*cp + 0.4*clip(cp, +/-600)  — both terms
+                # are the same stockfish number. The WDL sigmoid loss therefore
+                # has nothing independent to learn from, and has not had since we
+                # switched to SF labels. Emitting the TRUE outcome instead was
+                # measured (bank B, same games and scores, real win/draw/loss):
+                # it made the net WORSE, 0.340 -> 0.290 corr-vs-SF, because a
+                # +1/0/-1 label is high-variance and 200k rows cannot average it
+                # out. Not worth fixing unless NNUE is revived at much larger
+                # scale. See tools/nnue_gate.py for why NNUE is shelved at all.
                 result = max(-1.0, min(1.0, cp_white / 600.0))
                 rows_q.put(f"{fen},{score},{round(result, 3)}\n")
     finally:

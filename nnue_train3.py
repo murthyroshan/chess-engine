@@ -12,9 +12,9 @@ Speed target: 5-10x over v2 — required for Stockfish-teacher datasets
 (500k-1M rows) to fit useful epoch counts inside 5h Actions chunks.
 """
 import argparse
+import array
 import csv
 import os
-import random
 import sys
 import time
 
@@ -41,8 +41,24 @@ def sigmoid(x):
     return 1.0 / (1.0 + np.exp(-x / K_WDL))
 
 
-def load_rows(path):
-    fens, scores, results = [], [], []
+def load_features(path, progress_every=250_000):
+    """Stream the CSV straight into flat buffers: parse a row, turn it into
+    features, drop the text. Nothing per-row and Python-object-shaped ever
+    accumulates.
+
+    The old two-phase load (whole CSV -> `fens`/`scores`/`results` lists ->
+    a second pass building 2 python lists of boxed ints PER ROW -> Ragged on
+    top of all that, everything live at once) cost roughly 1.5KB/row and OOM-
+    killed the Actions runner at 11.08M rows (run #6, exit 143 the moment
+    training started). This costs ~130B/row: a flat int32 index buffer plus an
+    int64 offset per perspective, so a full 20M-row bank fits in ~3GB.
+
+    Returns (Ragged white, Ragged black, targets_cp, sides, n_read).
+    """
+    cat_w = array.array("i"); off_w = array.array("q", [0])
+    cat_b = array.array("i"); off_b = array.array("q", [0])
+    tg = array.array("f"); sd = array.array("b")
+    n_read = 0
     with open(path, newline="", encoding="utf-8-sig") as f:
         for row in csv.reader(f):
             if len(row) < 3 or row[0].strip().lower() == "fen":
@@ -51,23 +67,39 @@ def load_rows(path):
                 s = float(row[1]); r = float(row[2])
             except ValueError:
                 continue
-            fens.append(row[0]); scores.append(s); results.append(r)
-    return fens, scores, results
+            n_read += 1
+            fen = row[0]
+            wf, bf, side = _fen_to_features(fen)
+            if not wf or not bf:      # covers None (unparseable) and empty
+                continue
+            cat_w.extend(wf); off_w.append(len(cat_w))
+            cat_b.extend(bf); off_b.append(len(cat_b))
+            tg.append(0.6 * s + 0.4 * (r * _stm_sign(fen)) * 600.0)
+            sd.append(side)
+            if n_read % progress_every == 0:
+                print(f"  ...{n_read} rows", flush=True)
+    return (Ragged(cat_w, off_w), Ragged(cat_b, off_b),
+            np.frombuffer(tg, dtype=np.float32),
+            np.frombuffer(sd, dtype=np.int8), n_read)
 
 
 class Ragged:
-    """Concatenated per-sample index lists: cat[off[i]:off[i+1]] = sample i."""
+    """Concatenated per-sample index lists: cat[off[i]:off[i+1]] = sample i.
 
-    def __init__(self, lists):
-        self.off = np.zeros(len(lists) + 1, dtype=np.int64)
-        np.cumsum([len(l) for l in lists], out=self.off[1:])
-        self.cat = np.fromiter((x for l in lists for x in l),
-                               dtype=np.int64, count=int(self.off[-1]))
+    Wraps the loader's array.array buffers zero-copy (np.frombuffer), so the
+    indices are never boxed as python ints. The buffers are pinned on the
+    instance because the numpy views do not own their memory.
+    """
+
+    def __init__(self, cat, off):
+        self._buf = (cat, off)
+        self.cat = np.frombuffer(cat, dtype=np.int32)
+        self.off = np.frombuffer(off, dtype=np.int64)
 
     def batch(self, idx):
         """(concat indices, per-sample counts) for the samples in idx."""
         counts = (self.off[idx + 1] - self.off[idx]).astype(np.int64)
-        out = np.empty(int(counts.sum()), dtype=np.int64)
+        out = np.empty(int(counts.sum()), dtype=np.int32)
         pos = 0
         for i, n in zip(idx, counts):
             out[pos:pos + n] = self.cat[self.off[i]:self.off[i] + n]
@@ -123,42 +155,22 @@ def main():
     args = ap.parse_args()
     t_start = time.time()
 
-    print(f"[Train3] Loading {args.data}...", flush=True)
-    fens, scores, results = load_rows(args.data)
-    n = len(fens)
+    print(f"[Train3] Loading + featurizing {args.data}...", flush=True)
+    t0 = time.time()
+    W, Bk, targets_cp, sides, n = load_features(args.data)
     if n == 0:
         sys.exit("[Train3] no samples")
-    print(f"[Train3] {n} samples", flush=True)
+    m = len(sides)
+    mb = (W.cat.nbytes + W.off.nbytes + Bk.cat.nbytes + Bk.off.nbytes
+          + targets_cp.nbytes + sides.nbytes) / 1e6
+    print(f"[Train3] {m}/{n} valid samples, features done "
+          f"({time.time()-t0:.0f}s, {mb:.0f}MB resident)", flush=True)
 
-    targets_cp = np.array(
-        [0.6 * scores[i] + 0.4 * (results[i] * _stm_sign(fens[i])) * 600.0
-         for i in range(n)], dtype=np.float32)
-
-    print("[Train3] Computing features...", flush=True)
-    t0 = time.time()
-    wfl, bfl, sides_l, keep = [], [], [], []
-    for i, fen in enumerate(fens):
-        wf, bf, side = _fen_to_features(fen)
-        if wf is None or bf is None or not wf or not bf:
-            continue
-        keep.append(i); wfl.append(wf); bfl.append(bf); sides_l.append(side)
-        if (i + 1) % 50000 == 0:
-            print(f"  ...{i+1}/{n}", flush=True)
-    targets_cp = targets_cp[np.array(keep, dtype=np.int64)]
-    sides = np.array(sides_l, dtype=np.int8)
-    W = Ragged(wfl); Bk = Ragged(bfl)
-    del fens, scores, results, wfl, bfl, sides_l
-    import gc; gc.collect()
-    m = len(keep)
-    print(f"[Train3] features done ({time.time()-t0:.0f}s), valid {m}/{n}",
-          flush=True)
-
-    rng = random.Random(1234)
-    vi = list(range(m))
-    rng.shuffle(vi)
+    rng = np.random.default_rng(1234)
+    perm = rng.permutation(m)
     n_val = max(1, int(m * args.val_split))
-    val_idx = np.array(vi[:n_val], dtype=np.int64)
-    train_idx = vi[n_val:]
+    val_idx = perm[:n_val]
+    train_idx = perm[n_val:].copy()
     print(f"[Train3] train {len(train_idx)} / val {len(val_idx)}", flush=True)
 
     weights = NNUEWeights(random_init=True)
@@ -218,7 +230,7 @@ def main():
         ep_loss = 0.0
         bc_n = 0
         for s in range(0, len(train_idx), bs):
-            idx = np.array(train_idx[s:s + bs], dtype=np.int64)
+            idx = train_idx[s:s + bs]
             B = len(idx)
             (wc, wcnt, bcat, bcnt, aw, ab, white_stm,
              X, pre1, h1, pred) = forward(idx)
