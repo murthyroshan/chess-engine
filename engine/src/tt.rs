@@ -68,39 +68,85 @@ fn unpack_move(p: u16) -> Option<MoveKey> {
 
 const NO_MOVE: u16 = 0xFFFF;
 
-#[derive(Copy, Clone)]
-struct TtEntry {
-    key: u64,
-    score: i32,
-    mv: u16,
-    depth: u8,
-    flag_gen: u8, // flag in low 2 bits, generation in high 6
+/// Lockless shared transposition table (Hyatt XOR trick).
+///
+/// Lazy SMP needs every thread hitting ONE table, so entries are two atomic
+/// words instead of a plain struct: `data` carries score/move/depth/flag, and
+/// `key_xor` carries `key ^ data`. A reader recomputes `key_xor ^ data` and
+/// only trusts the entry when it equals the key it asked for - so an entry
+/// torn by a concurrent writer is *detected*, never used. No locks, no
+/// per-thread tables, and a single-threaded search behaves exactly as before.
+///
+/// data layout (u64):  [63:32] score i32 | [31:16] move u16 | [15:8] depth u8
+///                     | [7:0] flag(2 bits) | generation(6 bits)
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+
+const EMPTY_DATA: u64 = 0;
+
+#[inline(always)]
+fn pack_data(score: i32, mv: u16, depth: u8, flag_gen: u8) -> u64 {
+    ((score as u32 as u64) << 32) | ((mv as u64) << 16) | ((depth as u64) << 8)
+        | (flag_gen as u64)
 }
 
-const EMPTY_ENTRY: TtEntry = TtEntry { key: 0, score: 0, mv: NO_MOVE, depth: 0, flag_gen: 0xFF };
+#[inline(always)]
+fn unpack_data(d: u64) -> (i32, u16, u8, u8) {
+    (
+        (d >> 32) as u32 as i32,
+        ((d >> 16) & 0xFFFF) as u16,
+        ((d >> 8) & 0xFF) as u8,
+        (d & 0xFF) as u8,
+    )
+}
 
 pub struct Tt {
-    entries: Vec<TtEntry>,
+    /// pairs: [key_xor, data]
+    entries: Vec<(AtomicU64, AtomicU64)>,
     mask: usize,
-    generation: u8, // 6-bit counter, bumped per top-level search
+    generation: AtomicU8, // 6-bit counter, bumped per top-level search
 }
 
+// Safety: every access goes through the atomics above, and the XOR check makes
+// a torn entry unusable rather than wrong.
+unsafe impl Sync for Tt {}
+unsafe impl Send for Tt {}
+
 impl Tt {
-    /// `size_mb` clamped to [1, 512]; entry = 16 bytes.
+    /// `size_mb` clamped to [1, 512]; entry = 16 bytes (two u64s).
     pub fn new(size_mb: usize) -> Tt {
         let size_mb = size_mb.clamp(1, 512);
-        let target = size_mb * 1024 * 1024 / std::mem::size_of::<TtEntry>();
+        let target = size_mb * 1024 * 1024 / 16;
         let n = target.next_power_of_two() / if target.is_power_of_two() { 1 } else { 2 };
-        Tt { entries: vec![EMPTY_ENTRY; n], mask: n - 1, generation: 0 }
+        let mut entries = Vec::with_capacity(n);
+        for _ in 0..n {
+            entries.push((AtomicU64::new(0), AtomicU64::new(EMPTY_DATA)));
+        }
+        Tt { entries, mask: n - 1, generation: AtomicU8::new(0) }
     }
 
-    pub fn clear(&mut self) {
-        self.entries.fill(EMPTY_ENTRY);
-        self.generation = 0;
+    pub fn clear(&self) {
+        for e in &self.entries {
+            e.0.store(0, Ordering::Relaxed);
+            e.1.store(EMPTY_DATA, Ordering::Relaxed);
+        }
+        self.generation.store(0, Ordering::Relaxed);
     }
 
-    pub fn new_search(&mut self) {
-        self.generation = (self.generation + 1) & 0x3F;
+    pub fn new_search(&self) {
+        let g = self.generation.load(Ordering::Relaxed);
+        self.generation.store((g + 1) & 0x3F, Ordering::Relaxed);
+    }
+
+    /// Read an entry and verify it was not torn by a concurrent writer.
+    #[inline(always)]
+    fn read(&self, key: u64) -> Option<(i32, u16, u8, u8)> {
+        let e = &self.entries[(key as usize) & self.mask];
+        let kx = e.0.load(Ordering::Relaxed);
+        let data = e.1.load(Ordering::Relaxed);
+        if data == EMPTY_DATA || (kx ^ data) != key {
+            return None;
+        }
+        Some(unpack_data(data))
     }
 
     /// Probe: (cutoff_score, ordering_move). Mirrors Python tt_lookup — the
@@ -113,14 +159,13 @@ impl Tt {
         beta: i32,
         ply: i32,
     ) -> (Option<i32>, Option<MoveKey>) {
-        let e = &self.entries[(key as usize) & self.mask];
-        if e.flag_gen == 0xFF || e.key != key {
+        let Some((e_score, e_mv, e_depth, e_flag_gen)) = self.read(key) else {
             return (None, None);
-        }
-        let mv = unpack_move(e.mv);
-        if (e.depth as i32) >= depth {
-            let score = score_from_tt(e.score, ply);
-            let flag = e.flag_gen & 0x03;
+        };
+        let mv = unpack_move(e_mv);
+        if (e_depth as i32) >= depth {
+            let score = score_from_tt(e_score, ply);
+            let flag = e_flag_gen & 0x03;
             if flag == TT_EXACT
                 || (flag == TT_LOWER_BOUND && score >= beta)
                 || (flag == TT_UPPER_BOUND && score <= alpha)
@@ -133,37 +178,44 @@ impl Tt {
 
     /// Raw move probe (for PV extraction).
     pub fn probe_move(&self, key: u64) -> Option<MoveKey> {
-        let e = &self.entries[(key as usize) & self.mask];
-        if e.flag_gen == 0xFF || e.key != key {
-            return None;
-        }
-        unpack_move(e.mv)
+        self.read(key).and_then(|(_, mv, _, _)| unpack_move(mv))
     }
 
     /// Depth-preferred + generation-aged replacement; same-key always replaces.
-    pub fn store(&mut self, key: u64, depth: i32, score: i32, flag: u8, mv: Option<MoveKey>, ply: i32) {
+    pub fn store(&self, key: u64, depth: i32, score: i32, flag: u8, mv: Option<MoveKey>,
+                 ply: i32) {
         let idx = (key as usize) & self.mask;
         let e = &self.entries[idx];
-        let replace = e.flag_gen == 0xFF
-            || e.key == key
-            || (e.flag_gen >> 2) != self.generation
-            || depth as u8 >= e.depth;
+        let generation = self.generation.load(Ordering::Relaxed);
+        let old_kx = e.0.load(Ordering::Relaxed);
+        let old_data = e.1.load(Ordering::Relaxed);
+        let old_valid = old_data != EMPTY_DATA;
+        let old_key_matches = old_valid && (old_kx ^ old_data) == key;
+        let (_, old_mv, old_depth, old_flag_gen) = unpack_data(old_data);
+
+        let replace = !old_valid
+            || old_key_matches
+            || (old_flag_gen >> 2) != generation
+            || depth as u8 >= old_depth;
         if !replace {
             return;
         }
         // Keep the old move if the new store has none for the same position.
         let packed = match mv {
             Some(mk) => pack_move(mk),
-            None if e.key == key && e.flag_gen != 0xFF => e.mv,
+            None if old_key_matches => old_mv,
             None => NO_MOVE,
         };
-        self.entries[idx] = TtEntry {
-            key,
-            score: score_to_tt(score, ply),
-            mv: packed,
-            depth: depth.clamp(0, 255) as u8,
-            flag_gen: (flag & 0x03) | (self.generation << 2),
-        };
+        let data = pack_data(
+            score_to_tt(score, ply),
+            packed,
+            depth.clamp(0, 255) as u8,
+            (flag & 0x03) | (generation << 2),
+        );
+        // Write data first, then the XOR guard: a reader that catches us
+        // mid-write fails the check and simply misses.
+        e.1.store(data, Ordering::Relaxed);
+        e.0.store(key ^ data, Ordering::Relaxed);
     }
 }
 

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::board::Board;
 use crate::movegen::legal_moves;
-use crate::search::{iterative_deepening, SearchState, TimeMan};
+use crate::search::{search_smp, SearchState, TimeMan};
 
 fn send(s: &str) {
     println!("{s}");
@@ -128,6 +128,12 @@ pub fn uci_loop() {
     let mut board = Board::startpos();
     let mut history: Vec<u64> = vec![board.key];
     let mut hash_mb: usize = 64;
+    // Lazy SMP (2026-07-12): the engine was single-threaded, using one core
+    // of the box while the rest idled. Helpers share one lockless TT.
+    // 2 by default ON THIS BRANCH so the cloud A/B measures the parallel
+    // search (the harness never sends `setoption name Threads`). Master
+    // keeps 1 until the A/B says this is worth it.
+    let mut threads: usize = 2;
     let mut contempt: i32 = crate::eval::DEFAULT_CONTEMPT;
     let mut own_book = false;
     let file_book = load_book();
@@ -155,6 +161,7 @@ pub fn uci_loop() {
                 send(&format!("id name {}", crate::NAME));
                 send("id author YourFish");
                 send("option name Hash type spin default 64 min 1 max 512");
+                send("option name Threads type spin default 2 min 1 max 8");
                 send("option name Contempt type spin default 50 min 0 max 200");
                 send("option name OwnBook type check default false");
                 send("uciok");
@@ -186,6 +193,10 @@ pub fn uci_loop() {
                         hash_mb = (v.clamp(1, 512)) as usize;
                         join_search(&mut search_thread, &stop);
                         *state.lock().unwrap() = SearchState::new(hash_mb);
+                    }
+                    (Some("threads"), Some(v)) => {
+                        threads = v.clamp(1, 8) as usize;
+                        join_search(&mut search_thread, &stop);
                     }
                     (Some("contempt"), Some(v)) => {
                         contempt = v.clamp(0, 200) as i32;
@@ -297,7 +308,7 @@ pub fn uci_loop() {
                     guard.report = true;
                     guard.reps = hist;
                     guard.excluded = excluded; // empty unless this go excluded moves
-                    let mv = iterative_deepening(&mut b, depth, &tm, &mut guard);
+                    let mv = search_smp(&mut b, depth, &tm, &mut guard, threads);
                     match mv {
                         Some(m) => send(&format!("bestmove {}", m.uci())),
                         None => send("bestmove 0000"),

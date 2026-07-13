@@ -48,7 +48,7 @@ impl TimeMan {
 // ------------------------------------------------------------ search state ---
 
 pub struct SearchState {
-    pub tt: Tt,
+    pub tt: std::sync::Arc<Tt>,
     killers: [[Option<MoveKey>; 2]; MAX_KILLERS_PLY],
     history: Box<[[i32; 120]; 13]>,
     pub nodes: u64,
@@ -89,7 +89,25 @@ fn acc_pop(state: &mut SearchState) {
 impl SearchState {
     pub fn new(hash_mb: usize) -> SearchState {
         SearchState {
-            tt: Tt::new(hash_mb),
+            tt: std::sync::Arc::new(Tt::new(hash_mb)),
+            killers: [[None; 2]; MAX_KILLERS_PLY],
+            history: Box::new([[0; 120]; 13]),
+            nodes: 0,
+            last_score: 0,
+            contempt: crate::eval::DEFAULT_CONTEMPT,
+            reps: Vec::new(),
+            report: false,
+            acc: None,
+            excluded: Vec::new(),
+        }
+    }
+
+    /// A fresh search state that SHARES an existing table - the Lazy SMP
+    /// helpers each get their own killers/history/accumulator but hit the same
+    /// transposition table, which is where the parallel speed-up comes from.
+    pub fn with_tt(tt: std::sync::Arc<Tt>) -> SearchState {
+        SearchState {
+            tt,
             killers: [[None; 2]; MAX_KILLERS_PLY],
             history: Box::new([[0; 120]; 13]),
             nodes: 0,
@@ -691,6 +709,45 @@ pub fn iterative_deepening(
 /// Python-parity alias.
 pub fn search(board: &mut Board, max_depth: i32, tm: &TimeMan, state: &mut SearchState) -> Option<Move> {
     iterative_deepening(board, max_depth, tm, state)
+}
+
+/// Lazy SMP: run `threads` searches over ONE shared transposition table.
+///
+/// The helpers are not coordinated - they simply search the same position with
+/// their own killers/history and (deliberately) start a ply deeper, so they
+/// race ahead, fill the shared table with useful bounds and moves, and the main
+/// thread rides those cutoffs to a deeper iteration in the same wall-clock. The
+/// main thread's result is the one played; helpers are stopped and joined.
+///
+/// `threads <= 1` is byte-identical to the old single-threaded search.
+pub fn search_smp(board: &mut Board, max_depth: i32, tm: &TimeMan,
+                  state: &mut SearchState, threads: usize) -> Option<Move> {
+    if threads <= 1 {
+        return iterative_deepening(board, max_depth, tm, state);
+    }
+    let mut handles = Vec::new();
+    for i in 1..threads {
+        let tt = std::sync::Arc::clone(&state.tt);
+        let mut hb = board.clone();
+        let htm = tm.clone();
+        let reps = state.reps.clone();
+        let contempt = state.contempt;
+        let hdepth = (max_depth + (i as i32 & 1)).min(64);
+        handles.push(std::thread::spawn(move || {
+            let mut hs = SearchState::with_tt(tt);
+            hs.reps = reps;
+            hs.contempt = contempt;
+            hs.report = false;             // only the main thread talks UCI
+            let _ = iterative_deepening(&mut hb, hdepth, &htm, &mut hs);
+        }));
+    }
+    let best = iterative_deepening(board, max_depth, tm, state);
+    // The main thread decided: stop the helpers and reap them.
+    tm.stop.store(true, Ordering::Relaxed);
+    for h in handles {
+        let _ = h.join();
+    }
+    best
 }
 
 // ---------------------------------------------------------------------- tests ---
