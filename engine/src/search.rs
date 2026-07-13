@@ -378,12 +378,15 @@ fn alphabeta(
     }
 
     // FIX 1+2: draw detection inside the search (Python has neither).
+    // Draws score -contempt from the SIDE TO MOVE, so both colours dislike a
+    // draw by the same amount. Contempt used to live in the eval anchored to
+    // BLACK, which made the engine draw-SEEKING as White (review finding #3).
     if ply > 0 {
         if board.halfmove_clock >= 100 {
-            return 0;
+            return -state.contempt;
         }
         if state.is_repetition(board.key, board.halfmove_clock) {
-            return 0;
+            return -state.contempt;
         }
     }
 
@@ -515,7 +518,8 @@ fn alphabeta(
         if quiet_futility_pruned && !in_check {
             return alpha;
         }
-        return if in_check { -(INF - ply) } else { 0 };
+        // Stalemate is a draw: score it like the other draws (-contempt).
+        return if in_check { -(INF - ply) } else { -state.contempt };
     }
     let flag = if alpha > original_alpha { TT_EXACT } else { TT_UPPER_BOUND };
     state.tt.store(key, depth, alpha, flag, best_move_so_far, ply);

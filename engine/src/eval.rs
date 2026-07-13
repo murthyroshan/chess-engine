@@ -764,9 +764,14 @@ pub fn evaluate_handcrafted(board: &mut Board, quiescence: bool, contempt: i32) 
             }
         }
     }
-    if board.side == -1 {
-        score -= contempt;
-    }
+    // Contempt no longer lives in the eval. It used to subtract `contempt`
+    // whenever BLACK was to move - so a 50cp anti-draw bonus for Black is a
+    // 50cp DRAW bonus for White, i.e. the engine was draw-seeking as White.
+    // It also made every score wobble +-50cp with leaf parity (exactly the
+    // aspiration half-window), forcing pointless re-searches. Draws are now
+    // scored -contempt at the draw sites in search.rs, symmetric for both
+    // colours (2026-07-11 review finding #3).
+    let _ = contempt;
     score
 }
 
