@@ -45,7 +45,8 @@ def load_meta():
     if os.path.exists(META):
         with open(META, encoding="utf-8") as f:
             return json.load(f)
-    return {"run": 0, "epochs_done": 0, "rows": 0, "last_ab": None}
+    return {"run": 0, "epochs_done": 0, "rows": 0, "last_ab": None,
+            "last_val": None}
 
 
 def save_meta(meta):
@@ -140,6 +141,15 @@ GAME_TARGET_ROWS = 20_000_000
 #      export path were all verified sound (2026-07-11 review) - the net was
 #      simply starved. v5 keeps everything and raises the bank to 20M rows.
 BANK_VERSION = 5
+
+# The A/B match is only worth its runner time once the net can actually tell
+# positions apart. At 102cp validation RMSE the eval cannot separate a pawn-up
+# position from an equal one, and the match duly came back 0/16/0 (-800 Elo) on
+# runs #3 and #4 - two runs that each spent ~45 min (ab_min + slack, carved out
+# of the TRAINING window) to reprove a foregone conclusion. Skip the match until
+# val RMSE clears this gate and give the time back to the actual bottleneck:
+# data and epochs.
+AB_GATE_CP = 60.0
 
 
 def apply_bank_version(meta):
@@ -294,22 +304,44 @@ def main():
                f"({meta['rows']} total in the cumulative CSV). Training next.",
                title="📊 DATA STAGE DONE")
 
-        remaining = args.budget_min - (time.time() - t0) / 60 - args.ab_min - 10
+        # Reserve A/B time only when the PREVIOUS run's net cleared the gate -
+        # the training budget has to be sized before we know this run's val, so
+        # the decision keys off last_val. A net that crosses the gate this run
+        # gets its match on the next one; a one-run delay costs nothing.
+        prev_val = meta.get("last_val")
+        ab_due = prev_val is not None and prev_val <= AB_GATE_CP
+        reserve = args.ab_min if ab_due else 0.0
+
+        remaining = args.budget_min - (time.time() - t0) / 60 - reserve - 10
         epochs, val = stage_train(max(10, remaining))
         meta["epochs_done"] += epochs
+        meta["last_val"] = val
         save_meta(meta)
         notify(f"run #{run_no}: +{epochs} epochs (total {meta['epochs_done']}), "
-               f"best val RMSE {val}cp. A/B match next.",
+               f"best val RMSE {val}cp. "
+               + ("A/B match next." if ab_due else
+                  f"A/B skipped (gate {AB_GATE_CP:.0f}cp)."),
                title="🧠 TRAINING CHUNK DONE")
 
-        ab = stage_ab()
-        meta["last_ab"] = ab
-        save_meta(meta)
-        wld = "/".join(ab["wld"]) if ab["wld"] else "?"
-        notify(f"run #{run_no}: NNUE vs handcrafted W/L/D {wld}, "
-               f"Elo {ab['elo']}, LOS {ab['los']}%. "
-               f"(keep rule: +Elo and LOS ≥ 75%)",
-               title="⚔️ A/B RESULT")
+        if not ab_due:
+            meta["last_ab"] = None
+            save_meta(meta)
+            notify(f"run #{run_no}: no A/B - val RMSE {val}cp is above the "
+                   f"{AB_GATE_CP:.0f}cp gate, so the net still cannot separate "
+                   f"a pawn-up position from an equal one and the match is a "
+                   f"foregone loss. {args.ab_min + 10:.0f} min went to data and "
+                   f"epochs instead. The match resumes automatically once val "
+                   f"clears the gate.",
+                   title="⏭ A/B SKIPPED — net not ready")
+        else:
+            ab = stage_ab()
+            meta["last_ab"] = ab
+            save_meta(meta)
+            wld = "/".join(ab["wld"]) if ab["wld"] else "?"
+            notify(f"run #{run_no}: NNUE vs handcrafted W/L/D {wld}, "
+                   f"Elo {ab['elo']}, LOS {ab['los']}%. "
+                   f"(keep rule: +Elo and LOS ≥ 75%)",
+                   title="⚔️ A/B RESULT")
 
         took = (time.time() - t0) / 60
         notify(f"run #{run_no} finished cleanly in {took:.0f} min. "
