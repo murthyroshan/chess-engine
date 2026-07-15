@@ -66,11 +66,36 @@ Brilliant · Great · Best · Excellent · Good · Book · Inaccuracy · Mistake
 
 <img src="docs/screenshots/graph.png" alt="Evaluation graph" width="100%">
 
-Every move plotted, with the blunder that decided the game marked in red.
+Every move plotted, so you can see exactly where the game turned.
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**Moves**
+
+<img src="docs/screenshots/moves.png" alt="Move list" width="100%">
+
+Move list with navigation and an Explore mode for branching off any position.
+
+</td>
+<td width="50%" valign="top">
+
+**Settings**
+
+<img src="docs/screenshots/settings.png" alt="Settings" width="100%">
+
+Eval bar, board flip, sound, and engine depth.
 
 </td>
 </tr>
 </table>
+
+### 🔍 Lens
+Read a board from anywhere on your screen — lichess, YouTube, a PDF — and analyse it here.
+
+<img src="docs/screenshots/lens.png" alt="YourFish Lens" width="900">
 
 </div>
 
