@@ -225,7 +225,11 @@ def stage_sf_datagen(minutes, meta):
 def stage_train(minutes, epochs=200):
     cmd = [sys.executable, "nnue_train3.py", "--data", CUM_CSV,
            "--epochs", str(epochs), "--batch-size", "256", "--lr", "1e-3",
-           "--weights", CKPT, "--max-minutes", str(int(minutes))]
+           "--weights", CKPT, "--max-minutes", str(int(minutes)),
+           # Blend cp-space loss in (default 0.5). Overridable via env so the
+           # loop can sweep it without a code edit; keeps gradient on the
+           # decisive tail the keep-gate grades, the main lever past ~0.60 corr.
+           "--cp-weight", os.environ.get("NNUE_CP_WEIGHT", "0.5")]
     if os.path.exists(CKPT):
         cmd += ["--init-weights", CKPT]
     r = sh(cmd, capture_output=True, text=True)

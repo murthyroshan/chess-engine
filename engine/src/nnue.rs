@@ -508,11 +508,14 @@ pub fn nnue_weights() -> Option<&'static NnueWeights> {
 /// SLOW rebuild path — used by batch `eval` and as the parity reference.
 pub fn nnue_eval_if_loaded(board: &Board, contempt: i32) -> Option<i32> {
     NNUE.get().map(|w| {
-        let mut score = nnue_evaluate(board, w);
-        if board.side == -1 {
-            score -= contempt;
-        }
-        score
+        // Contempt does NOT live in the eval — see eval.rs. This seam used to
+        // subtract it whenever BLACK was to move, which is a draw BONUS for
+        // White (the draw-seeking bug, +68 Elo when it was removed from the
+        // handcrafted eval). It survived here because the NNUE path
+        // short-circuits evaluate(), so every net ran with a phantom 50cp
+        // side-to-move bias on top of the search's (correct) draw contempt.
+        let _ = contempt;
+        nnue_evaluate(board, w)
     })
 }
 
@@ -520,7 +523,7 @@ pub fn nnue_eval_if_loaded(board: &Board, contempt: i32) -> Option<i32> {
 /// search-maintained accumulator (debug builds assert the two paths agree).
 pub fn nnue_eval_from_acc(board: &Board, pair: &AccPair, contempt: i32) -> Option<i32> {
     NNUE.get().map(|w| {
-        let mut score = nnue_evaluate_from_acc(board, pair, w);
+        let score = nnue_evaluate_from_acc(board, pair, w);
         // Integer accumulator add/sub commutes exactly, so the incremental
         // path must equal a full rebuild BIT-FOR-BIT. Any difference at all
         // is a real delta bug (the old float path tolerated +/-1cp drift).
@@ -534,9 +537,7 @@ pub fn nnue_eval_from_acc(board: &Board, pair: &AccPair, contempt: i32) -> Optio
                 board.to_fen()
             );
         }
-        if board.side == -1 {
-            score -= contempt;
-        }
+        let _ = contempt; // never in the eval — see nnue_eval_if_loaded
         score
     })
 }

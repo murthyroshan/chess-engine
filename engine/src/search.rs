@@ -233,11 +233,28 @@ fn order_moves(state: &SearchState, board: &mut Board, moves: Vec<Move>,
 /// checks 6).
 const QS_QUIET_CHECKS: bool = false;
 
+/// Hard ceiling on quiescence recursion depth (captures + check evasions).
+/// The in-check branch below expands EVERY evasion and recurses with no
+/// repetition / 50-move guard (unlike alphabeta), so a mutual perpetual-check
+/// motif — each side's non-capturing evasion re-checks the other king — would
+/// recurse without bound and overflow the stack mid-search (a crash = a lost
+/// rated game). The cap is far deeper than any real capture/check sequence, so
+/// normal search, bench, and oracle results are unaffected.
+const QS_MAX_PLY: i32 = 64;
+
 fn quiescence(state: &mut SearchState, board: &mut Board, mut alpha: i32, beta: i32,
               ply: i32, qply: i32) -> i32 {
     state.nodes += 1;
     let side = board.side;
     let in_check = is_in_check(board, side);
+
+    // Depth-cap fallback: bound the recursion (see QS_MAX_PLY). Return a static
+    // eval even when in check — approximate but finite, which beats a crash.
+    // stm-relative to match stand_pat/alphabeta's convention.
+    if qply >= QS_MAX_PLY {
+        let top = state.acc.as_ref().map(|a| a.top());
+        return crate::eval::evaluate_acc(board, top, true, state.contempt) * board.side as i32;
+    }
 
     // A check must be answered: no standing pat while in check.
     let mut stand_pat = -INF;
@@ -377,16 +394,32 @@ fn alphabeta(
         return 0;
     }
 
-    // FIX 1+2: draw detection inside the search (Python has neither).
-    // Draws score -contempt from the SIDE TO MOVE, so both colours dislike a
-    // draw by the same amount. Contempt used to live in the eval anchored to
-    // BLACK, which made the engine draw-SEEKING as White (review finding #3).
+    // Draw detection inside the search (Python has neither).
+    //
+    // Contempt must be anchored to the ROOT, not to the node. A draw is worth
+    // -contempt to the side we are searching for and +contempt to the opponent;
+    // the tree is zero-sum, so both colours cannot dislike the same draw. In
+    // negamax a node's value is side-to-move-relative, so the root sees
+    // (-1)^ply * whatever we return here: a flat -contempt at every ply is
+    // correct at even plies and INVERTED at odd ones. With the default
+    // contempt of 50 that made the engine score a repetition as +50 and steer
+    // into it from any position inside a +/-50cp band around equality — the
+    // anti-draw setting was a draw-SEEKING setting, which is the same defect
+    // as the eval-side contempt bug (worth +68 Elo when it was fixed there).
+    let draw_score = if ply % 2 == 0 { -state.contempt } else { state.contempt };
     if ply > 0 {
         if board.halfmove_clock >= 100 {
-            return -state.contempt;
+            // FIDE 9.6/5.2: checkmate ends the game immediately and takes
+            // priority over the 50-move rule. Claiming the draw before
+            // generating a move blinded the engine to mate on the 100th
+            // halfmove (mate-in-1 with hmc=99 was scored as a draw and missed).
+            if is_in_check(board, board.side) && legal_moves(board).is_empty() {
+                return -(INF - ply);
+            }
+            return draw_score;
         }
         if state.is_repetition(board.key, board.halfmove_clock) {
-            return -state.contempt;
+            return draw_score;
         }
     }
 
@@ -479,6 +512,11 @@ fn alphabeta(
         }
 
         state.reps.push(board.key);
+        // PVS was A/B'd on this engine (2026-07-15, 400g/200 pairs @150ms on the
+        // pentanomial+SPRT harness): 48.0%, Elo -14 [-44,+16], "do not deploy".
+        // Good ordering + LMR already capture the gain, so the null-window
+        // re-search overhead nets slightly negative. Left as plain reduce-then-
+        // verify. (The old -79 reading was the pre-fix harness overstating it.)
         let mut score;
         if reduction > 0 {
             score = -alphabeta(state, board, depth - 1 - reduction, -beta, -alpha, ply + 1, true, tm);
@@ -518,8 +556,8 @@ fn alphabeta(
         if quiet_futility_pruned && !in_check {
             return alpha;
         }
-        // Stalemate is a draw: score it like the other draws (-contempt).
-        return if in_check { -(INF - ply) } else { -state.contempt };
+        // Stalemate is a draw: score it like the other draws (root-anchored).
+        return if in_check { -(INF - ply) } else { draw_score };
     }
     let flag = if alpha > original_alpha { TT_EXACT } else { TT_UPPER_BOUND };
     state.tt.store(key, depth, alpha, flag, best_move_so_far, ply);
@@ -845,5 +883,21 @@ mod tests {
         // fixed-depth results (bench, A/B, oracles) stay byte-identical.
         let (mv, _) = best("4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1", 3);
         assert_eq!(mv, "e4d5");
+    }
+
+    #[test]
+    fn quiescence_depth_cap_short_circuits_in_check() {
+        // At the qply ceiling the guard must return the static eval instead of
+        // expanding evasions — the bound that stops perpetual-check recursion
+        // from overflowing the stack. White is in check down the open e-file.
+        let mut b = Board::from_fen("4r3/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        let mut st = SearchState::new(16);
+        assert!(is_in_check(&b, b.side), "test position must be in check");
+        let capped = quiescence(&mut st, &mut b, -INF, INF, 0, QS_MAX_PLY);
+        let expected =
+            crate::eval::evaluate_acc(&mut b, None, true, st.contempt) * b.side as i32;
+        assert_eq!(capped, expected, "cap must short-circuit to the static eval");
+        // And it must be a finite, non-mate score (proves no runaway recursion).
+        assert!(capped.abs() < MATE_BOUND);
     }
 }

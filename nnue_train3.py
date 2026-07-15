@@ -28,6 +28,15 @@ from yourfish import NNUE_SCALE, NNUE_HIDDEN1_SIZE, NNUEWeights
 
 K_WDL = 400.0 / np.log(10.0)
 H1 = NNUE_HIDDEN1_SIZE
+# Centipawn-space normalization: a raw-cp error of S_CP contributes ~1.0 to the
+# loss, comparable to a full win-prob error, so the two blended terms are
+# balanced without hand-tuning. The pure win-prob (WDL) loss saturates for
+# |cp|>~400 (sigmoid flat), so it applies almost no gradient on the decisive
+# tail — but the keep-gate (nnue_gate.py) grades the net by cp-correlation vs
+# Stockfish over a bank with a ±2000 imbalance tail. Objective and metric were
+# pulling opposite ways on exactly the positions that decide the score. The
+# cp-space term restores gradient out on that tail. See --cp-weight.
+S_CP = 400.0
 
 
 def _stm_sign(fen: str) -> int:
@@ -152,7 +161,14 @@ def main():
     ap.add_argument("--val-split", type=float, default=0.05)
     ap.add_argument("--init-weights", default=None)
     ap.add_argument("--max-minutes", type=float, default=0)
+    # Fraction of the loss taken from centipawn-space MSE (the rest is the WDL
+    # win-prob MSE). 0.0 reproduces the old pure-WDL objective exactly; 0.5 is a
+    # balanced blend that keeps gradient on the decisive tail the keep-gate
+    # rewards; 1.0 is pure cp regression. Highest-leverage knob for beating the
+    # ~0.60 correlation ceiling.
+    ap.add_argument("--cp-weight", type=float, default=0.5)
     args = ap.parse_args()
+    cpw = float(min(1.0, max(0.0, args.cp_weight)))
     t_start = time.time()
 
     print(f"[Train3] Loading + featurizing {args.data}...", flush=True)
@@ -237,11 +253,16 @@ def main():
             t = targets_cp[idx]
             p = sigmoid(pred)
             pt = sigmoid(t)
-            err = p - pt
-            ep_loss += float((err * err).mean())
+            err_wdl = p - pt              # win-prob error (saturates on the tail)
+            err_cp = (pred - t) / S_CP    # cp error (linear all the way out)
+            ep_loss += float(((1.0 - cpw) * err_wdl * err_wdl
+                              + cpw * err_cp * err_cp).mean())
             bc_n += 1
-            d_out = (2.0 * err * p * (1.0 - p) / K_WDL * NNUE_SCALE / B
-                     ).astype(np.float32)[:, None]
+            # d(loss)/d(pred): WDL term via the sigmoid derivative p(1-p)/K, cp
+            # term linear; then chain pred = out*NNUE_SCALE and the 1/B batch mean.
+            d_pred = ((1.0 - cpw) * 2.0 * err_wdl * p * (1.0 - p) / K_WDL
+                      + cpw * 2.0 * err_cp / S_CP)
+            d_out = (d_pred * NNUE_SCALE / B).astype(np.float32)[:, None]
             dWout = h1.T @ d_out
             dbout = d_out.sum(axis=0)
             d_h1 = (d_out @ Wout.T) * ((pre1 > 0.0) & (pre1 < 127.0))
@@ -266,17 +287,22 @@ def main():
             Wout = opt.step("Wout", dWout, Wout)
             bout = opt.step("bout", dbout, bout)
         val_p, val_cp = evaluate_val()
+        # Select the best checkpoint on the SAME blended objective we train, so
+        # a cp-weighted run keeps the epoch that best fits the decisive tail
+        # rather than the one with the lowest win-prob loss.
+        val_blend = (1.0 - cpw) * val_p + cpw * (val_cp / S_CP) ** 2
         marker = ""
-        if val_p < best_val:
-            best_val = val_p
+        if val_blend < best_val:
+            best_val = val_blend
             weights.W1, weights.b1 = W1, b1
             weights.W2, weights.b2 = W2, b2
             weights.Wout, weights.bout = Wout, bout
             weights.save_weights(args.weights)
             best_saved = True
             marker = "  <-- new best (saved)"
-        print(f"Epoch {epoch}/{args.epochs}  train_p={ep_loss/max(bc_n,1):.6f}  "
+        print(f"Epoch {epoch}/{args.epochs}  train={ep_loss/max(bc_n,1):.6f}  "
               f"val_p={val_p:.6f}  val_cpRMSE={val_cp:.0f}  "
+              f"val_blend={val_blend:.6f} (cpw={cpw:.2f})  "
               f"({time.time()-et0:.0f}s){marker}", flush=True)
         if args.max_minutes and (time.time() - t_start) / 60.0 >= args.max_minutes:
             print(f"[Train3] wall-clock budget hit after epoch {epoch} — "

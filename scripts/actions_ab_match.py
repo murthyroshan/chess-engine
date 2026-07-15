@@ -27,6 +27,35 @@ from ab_harness import OPENINGS, UciEngine, _play_with_side_depths, summarize  #
 MAXMV = 200
 
 
+def _crash_result(exc, test_eng, base_eng):
+    """Score a game that raised mid-play instead of dropping it.
+
+    An exception out of _play_with_side_depths means an engine process died
+    (crash / OOM) or wedged — exactly the regression an A/B exists to catch.
+    Silently discarding it (the old behaviour) let a crash-prone TEST build
+    delete its own bad games and slip past the elo_lo>0 gate; the bias always
+    favoured the crashier side. Returns (test_relative_result, reason).
+
+    Attribution, most reliable first:
+      1. UciEngine._send tags the dead process by name in its RuntimeError.
+      2. Otherwise poll() both processes; the one that exited lost.
+      3. Still ambiguous (both/neither dead — e.g. a hang): charge it to TEST.
+         A deploy gate must be conservative about shipping a flaky build.
+    """
+    msg = str(exc)
+    if "'TEST'" in msg:
+        return 0.0, "TEST crashed"
+    if "'BASE'" in msg:
+        return 1.0, "BASE crashed"
+    test_dead = test_eng.proc.poll() is not None
+    base_dead = base_eng.proc.poll() is not None
+    if test_dead and not base_dead:
+        return 0.0, "TEST process died"
+    if base_dead and not test_dead:
+        return 1.0, "BASE process died"
+    return 0.0, "unattributable crash (charged to TEST)"
+
+
 def tg(text, title=""):
     tok = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     chat = os.environ.get("TELEGRAM_CHAT_ID", "")
@@ -75,7 +104,10 @@ def main():
         return a, b
 
     lock = threading.Lock()
-    outcomes = []
+    # Results keyed by GAME INDEX (not append order): workers finish games out
+    # of order, but pentanomial summarize() needs consecutive (2k, 2k+1) pairs
+    # aligned, so we reorder by index before summarizing.
+    results = {}
     jobs = queue.Queue()
     for i in range(args.games):
         jobs.put(i)
@@ -98,20 +130,32 @@ def main():
                     res, _ = _play_with_side_depths(a, b, opening, test_is_white,
                                                     None, None, args.movetime, MAXMV)
                 except Exception as e:  # noqa: BLE001
-                    print(f"[ab] game err w{wid}: {e!r}", flush=True)
+                    # Never drop the game — attribute the crash and score it,
+                    # so a crashy build cannot hide its losses from the gate.
+                    res, why = _crash_result(e, a, b)
+                    print(f"[ab] game err w{wid}: {e!r} -> {why}, scored {res}",
+                          flush=True)
+                    with lock:
+                        results[i] = res
                     try:
                         a.quit(); b.quit()
                     except Exception:
                         pass
-                    a, b = make_pair()
+                    try:
+                        a, b = make_pair()
+                    except Exception as e2:  # noqa: BLE001
+                        print(f"[ab] w{wid} respawn failed: {e2!r}", flush=True)
+                        return
                     continue
                 with lock:
-                    outcomes.append(res)
-                    if len(outcomes) % 20 == 0:
-                        w = sum(1 for r in outcomes if r == 1.0)
-                        d = sum(1 for r in outcomes if r == 0.5)
-                        l = sum(1 for r in outcomes if r == 0.0)
-                        print(f"[ab] {len(outcomes)}/{args.games} TEST {w}-{l}-{d}",
+                    results[i] = res
+                    done = len(results)
+                    if done % 20 == 0:
+                        vals = list(results.values())
+                        w = sum(1 for r in vals if r == 1.0)
+                        d = sum(1 for r in vals if r == 0.5)
+                        l = sum(1 for r in vals if r == 0.0)
+                        print(f"[ab] {done}/{args.games} TEST {w}-{l}-{d}",
                               flush=True)
         finally:
             try:
@@ -126,18 +170,34 @@ def main():
     for t in threads:
         t.join()
     mins = round((time.time() - t0) / 60.0, 1)
-    if not outcomes:
+    if not results:
         tg(f"{args.label}: A/B produced no games (engine start failure?)",
            title="YourFish cloud A/B ERROR")
         sys.exit(1)
-    s = summarize(outcomes, "TEST", "BASE")
+    # Reorder by game index so consecutive (2k, 2k+1) seat-swap pairs align for
+    # the pentanomial estimate. With H1 every game records a result, so this is
+    # normally the full 0..games-1 range; a truly lost worker just yields fewer.
+    ordered = [results[i] for i in range(args.games) if i in results]
+    s = summarize(ordered, "TEST", "BASE")
     verdict = (f"TEST vs BASE: {s['wins']}-{s['losses']}-{s['draws']} "
                f"({s['score']*100:.1f}%), Elo {s['elo']:+.0f} "
-               f"[{s['elo_lo']:+.0f},{s['elo_hi']:+.0f}] | {s['n']} games "
-               f"@{args.movetime}ms / {mins} min")
-    call = ("DEPLOY-WORTHY (lower bound > 0)" if s["elo_lo"] > 0 else
-            "positive but not significant" if s["score"] >= 0.5 else
-            "regression/neutral - do not deploy")
+               f"[{s['elo_lo']:+.0f},{s['elo_hi']:+.0f}] ({s['model']}) | "
+               f"{s['n']} games / {s['n_pairs']} pairs @{args.movetime}ms / {mins} min\n"
+               f"SPRT LLR {s['llr']:+.2f} [{s['sprt_lower']:.2f},{s['sprt_upper']:.2f}] "
+               f"(H0={s['elo0']:+.0f}/H1={s['elo1']:+.0f} Elo) -> {s['sprt_verdict']}")
+    # Prefer the SPRT verdict; fall back to the CI lower bound if it's still
+    # inconclusive (not enough games to accept either hypothesis yet).
+    v = s["sprt_verdict"]
+    if v.startswith("H1"):
+        call = "DEPLOY-WORTHY (SPRT accepted H1)"
+    elif v.startswith("H0"):
+        call = "DO NOT DEPLOY (SPRT accepted H0)"
+    elif s["elo_lo"] > 0:
+        call = "likely gain but SPRT inconclusive - consider more games"
+    elif s["score"] >= 0.5:
+        call = "positive but not significant"
+    else:
+        call = "regression/neutral - do not deploy"
     print(f"[verdict] {verdict}\n[call] {call}", flush=True)
     tg(f"{verdict}\n{call}", title=f"YourFish cloud A/B: {args.label}")
 

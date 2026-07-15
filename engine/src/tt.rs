@@ -181,7 +181,14 @@ impl Tt {
         self.read(key).and_then(|(_, mv, _, _)| unpack_move(mv))
     }
 
-    /// Depth-preferred + generation-aged replacement; same-key always replaces.
+    /// Depth-preferred + generation-aged replacement.
+    ///
+    /// Replace an entry when the slot is empty, the stored entry is from an
+    /// older search (aged out), or the new search is at least as deep. Crucially
+    /// this is uniform for same-key and colliding-key entries: a SHALLOW
+    /// re-search of a position (e.g. an LMR-reduced or verification search) must
+    /// NOT clobber a deeper bound/move already stored for that same position —
+    /// the old `old_key_matches => always replace` rule threw that depth away.
     pub fn store(&self, key: u64, depth: i32, score: i32, flag: u8, mv: Option<MoveKey>,
                  ply: i32) {
         let idx = (key as usize) & self.mask;
@@ -193,9 +200,9 @@ impl Tt {
         let old_key_matches = old_valid && (old_kx ^ old_data) == key;
         let (_, old_mv, old_depth, old_flag_gen) = unpack_data(old_data);
 
+        let stale_gen = (old_flag_gen >> 2) != generation;
         let replace = !old_valid
-            || old_key_matches
-            || (old_flag_gen >> 2) != generation
+            || stale_gen
             || depth as u8 >= old_depth;
         if !replace {
             return;
@@ -278,10 +285,35 @@ mod tests {
         let mut tt = Tt::new(1);
         let key = 42u64;
         tt.store(key, 10, 55, TT_EXACT, None, 0);
-        // Different key mapping to same slot index would be needed to test
-        // eviction; same key always replaces:
+        // A SHALLOWER re-search of the same position must not clobber the
+        // deeper entry (that threw away the depth-10 bound and cost Elo).
         tt.store(key, 2, 77, TT_EXACT, None, 0);
         let (s, _) = tt.lookup(key, 1, -INF, INF, 0);
-        assert_eq!(s, Some(77));
+        assert_eq!(s, Some(55), "deeper entry must survive a shallow store");
+    }
+
+    #[test]
+    fn equal_or_deeper_store_updates_same_key() {
+        let mut tt = Tt::new(1);
+        let key = 7u64;
+        tt.store(key, 5, 10, TT_EXACT, None, 0);
+        // Equal depth updates (fresher bound/move for the same position)...
+        tt.store(key, 5, 20, TT_EXACT, None, 0);
+        assert_eq!(tt.lookup(key, 1, -INF, INF, 0).0, Some(20));
+        // ...and a deeper search overrides it.
+        tt.store(key, 9, 30, TT_EXACT, None, 0);
+        assert_eq!(tt.lookup(key, 1, -INF, INF, 0).0, Some(30));
+    }
+
+    #[test]
+    fn new_search_generation_lets_shallow_overwrite() {
+        let mut tt = Tt::new(1);
+        let key = 99u64;
+        tt.store(key, 12, 44, TT_EXACT, None, 0);
+        // A later search (bumped generation) may reclaim the slot even with a
+        // shallower entry — otherwise deep stale entries would never age out.
+        tt.new_search();
+        tt.store(key, 1, 88, TT_EXACT, None, 0);
+        assert_eq!(tt.lookup(key, 1, -INF, INF, 0).0, Some(88));
     }
 }

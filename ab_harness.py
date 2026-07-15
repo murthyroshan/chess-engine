@@ -282,22 +282,86 @@ def _los(wins, losses):
     return 0.5 * (1.0 + math.erf((wins - losses) / math.sqrt(2.0 * n)))
 
 
-def summarize(outcomes, name_a, name_b):
+def _elo_to_score(elo):
+    """Logistic Elo model: expected game score in (0,1) for an Elo edge."""
+    return 1.0 / (1.0 + 10.0 ** (-elo / 400.0))
+
+
+def _sprt(pair_sums, elo0, elo1, alpha=0.05, beta=0.05):
+    """Gaussian-approximation SPRT on pentanomial PAIR scores (fishtest's model).
+
+    Each element of `pair_sums` is the summed A-score of a seat-swapped pair,
+    in {0, 0.5, 1.0, 1.5, 2.0}. Testing H0: Elo=elo0 vs H1: Elo=elo1, the
+    log-likelihood ratio over N pairs with sample mean m and sample variance
+    v of the pair score is  LLR = N*(p1-p0)/v*(m - (p0+p1)/2), where p0,p1 are
+    the pair means (2x the per-game score) under each hypothesis. Bounds are
+    the Wald thresholds for the given error rates. Returns
+    (llr, lower, upper, verdict).
+    """
+    lower = math.log(beta / (1.0 - alpha))
+    upper = math.log((1.0 - beta) / alpha)
+    n = len(pair_sums)
+    if n < 2:
+        return 0.0, lower, upper, "continue (need >=2 pairs)"
+    p0 = 2.0 * _elo_to_score(elo0)
+    p1 = 2.0 * _elo_to_score(elo1)
+    m = sum(pair_sums) / n
+    var = sum((x - m) ** 2 for x in pair_sums) / (n - 1)
+    var = max(var, 1e-9)  # all-identical pairs carry no information
+    llr = n * (p1 - p0) / var * (m - 0.5 * (p0 + p1))
+    if llr >= upper:
+        verdict = "H1 accepted (gainer)"
+    elif llr <= lower:
+        verdict = "H0 accepted (not a gain)"
+    else:
+        verdict = "continue (inconclusive)"
+    return llr, lower, upper, verdict
+
+
+def summarize(outcomes, name_a, name_b, elo0=0.0, elo1=5.0):
+    """Match statistics for an A-relative per-game result list IN GAME ORDER.
+
+    Consecutive games (2k, 2k+1) are assumed to be the SAME opening played from
+    both sides (seat-swap), so they are scored as a pentanomial PAIR. Pair
+    scoring removes the strong within-pair correlation that made the old
+    trinomial per-game variance mis-sized (a decisive opening yields win-as-
+    white + loss-as-black, which the pair nets to a draw); the CI and SPRT are
+    computed on pairs. Falls back to the trinomial estimate for <2 pairs.
+    """
     n = len(outcomes)
     wins = sum(1 for r in outcomes if r == 1.0)
     draws = sum(1 for r in outcomes if r == 0.5)
     losses = sum(1 for r in outcomes if r == 0.0)
     score = (wins + 0.5 * draws) / n if n else 0.5
-    mean = score
-    var = sum((r - mean) ** 2 for r in outcomes) / n if n else 0.0
-    se = math.sqrt(var / n) if n else 0.0
+
+    pair_sums = [outcomes[i] + outcomes[i + 1] for i in range(0, n - 1, 2)]
+    if len(pair_sums) >= 2:
+        npr = len(pair_sums)
+        mp = sum(pair_sums) / npr
+        varp = sum((x - mp) ** 2 for x in pair_sums) / (npr - 1)
+        se = math.sqrt(max(varp, 0.0) / npr) / 2.0  # /2: pair score -> game score
+        model = "pentanomial"
+    else:
+        var = sum((r - score) ** 2 for r in outcomes) / n if n else 0.0
+        se = math.sqrt(var / n) if n else 0.0
+        model = "trinomial"
+
     margin = 1.96 * se
     lo, hi = max(0.0, score - margin), min(1.0, score + margin)
+    llr, sprt_lo, sprt_hi, verdict = _sprt(pair_sums, elo0, elo1)
+    # LOS from the full (paired) distribution, not just decisive games.
+    if se > 0.0:
+        los = 0.5 * (1.0 + math.erf((score - 0.5) / (math.sqrt(2.0) * se)))
+    else:
+        los = 1.0 if score > 0.5 else (0.0 if score < 0.5 else 0.5)
     return {
         "n": n, "wins": wins, "draws": draws, "losses": losses,
-        "score": score, "score_margin": margin,
+        "score": score, "score_margin": margin, "se": se, "model": model,
+        "n_pairs": len(pair_sums),
         "elo": _elo(score), "elo_lo": _elo(lo), "elo_hi": _elo(hi),
-        "los": _los(wins, losses), "name_a": name_a, "name_b": name_b,
+        "los": los, "name_a": name_a, "name_b": name_b,
+        "llr": llr, "sprt_lower": sprt_lo, "sprt_upper": sprt_hi,
+        "sprt_verdict": verdict, "elo0": elo0, "elo1": elo1,
     }
 
 
@@ -309,8 +373,10 @@ def print_report(s):
     print(f"  Games : {s['n']}")
     print(f"  A W/L/D: {s['wins']} / {s['losses']} / {s['draws']}")
     print(f"  Score : {s['score']*100:.1f}%  (+/- {s['score_margin']*100:.1f}%)")
-    print(f"  Elo(A-B): {s['elo']:+.0f}  [{s['elo_lo']:+.0f}, {s['elo_hi']:+.0f}]  (95% CI)")
+    print(f"  Elo(A-B): {s['elo']:+.0f}  [{s['elo_lo']:+.0f}, {s['elo_hi']:+.0f}]  (95% CI, {s['model']})")
     print(f"  LOS   : {s['los']*100:.1f}%  (chance A is genuinely stronger)")
+    print(f"  SPRT  : LLR {s['llr']:+.2f}  [{s['sprt_lower']:.2f}, {s['sprt_upper']:.2f}]  "
+          f"H0={s['elo0']:+.0f} H1={s['elo1']:+.0f} Elo -> {s['sprt_verdict']}")
     print("=" * 60 + "\n")
 
 
@@ -325,7 +391,12 @@ def run_match(cmd_a, cmd_b, games, depth, movetime, max_moves,
     outcomes = []
     try:
         for i in range(games):
-            opening = OPENINGS[i % len(OPENINGS)]
+            # Seat-swapped pairs: games 2k and 2k+1 replay ONE opening with A
+            # on each colour. Advancing the opening every TWO games (not every
+            # game) is what makes the pentanomial pairing in summarize() valid
+            # and removes the old colour bias (each opening was locked to one
+            # colour for A when opening-index parity tracked game parity).
+            opening = OPENINGS[(i // 2) % len(OPENINGS)]
             a_is_white = (i % 2 == 0)
             da = a_depth if a_depth is not None else depth
             db = b_depth if b_depth is not None else depth

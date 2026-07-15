@@ -148,12 +148,20 @@ def clock_to_movetime(wtime_ms: int, btime_ms: int, winc_ms: int, binc_ms: int,
     # two games flagged in playable positions). Below these thresholds we
     # trade depth for clock survival; with any increment the clock REBUILDS
     # because every tier budgets under it.
+    # The returned value is the ENGINE THINK time; the real wall cost of a move
+    # is think + move_overhead_ms (two HTTP round-trips + latency). The base and
+    # conserve tiers already subtract the overhead; the scramble/emergency tiers
+    # historically did NOT, so a move that "thinks 200ms" could burn 700ms of a
+    # near-empty clock and flag. Subtract it here too, floored at the engine's
+    # minimum (below that we cannot go — just move as fast as possible).
     if remaining <= 3_000:
         # scramble: near-instant replies, survive on the increment
-        return max(cfg.min_movetime_ms, min(200, int(remaining / 5)))
+        budget = min(200, int(remaining / 5)) - cfg.move_overhead_ms
+        return max(cfg.min_movetime_ms, budget)
     if remaining <= 12_000:
         # emergency: sub-second moves
-        return int(max(300, min(800, inc * 0.5 + 200)))
+        budget = int(min(800, inc * 0.5 + 200)) - cfg.move_overhead_ms
+        return max(cfg.min_movetime_ms, budget)
     if remaining <= 30_000:
         # conserve: pace under the increment, never dig into the reserve
         return int(max(800, min(2000, inc * 0.8 + remaining / 60.0
@@ -404,6 +412,15 @@ class LichessBot:
         self.bot_id: Optional[str] = None
         self._active = set()          # game ids currently being played
         self._active_lock = None      # lazily created threading.Lock
+        # Challenges accepted but whose gameStart has not arrived yet. They
+        # occupy a concurrency slot from the moment we accept, so two challenges
+        # racing in cannot both pass the capacity check and start at once
+        # (2026-07-10: two rated blitz games at once -> both lost on time on the
+        # 2C/4T box). challenge id == the eventual game id on Lichess. Maps id ->
+        # monotonic accept time so a reservation that never starts (opponent
+        # cancels / accept silently 4xx'd) expires instead of blocking forever.
+        self._pending = {}
+        self._pending_ttl = 30.0      # seconds before a dead reservation frees its slot
 
     def _log(self, msg: str) -> None:
         import time
@@ -732,12 +749,43 @@ class LichessBot:
             self._discard_active(game_id)
 
     # -- concurrency bookkeeping (one worker per game) -----------------------
-    def _mark_active(self, game_id: str) -> bool:
-        """Reserve a game id; returns False if it is already being played."""
+    def _lock(self):
         import threading
         if self._active_lock is None:
             self._active_lock = threading.Lock()
-        with self._active_lock:
+        return self._active_lock
+
+    def _reserve_slot(self, challenge_id: str) -> bool:
+        """Atomically check capacity (active + pending) and reserve a slot for a
+        challenge we are about to accept. Returns False if already at capacity.
+
+        Reserving here — not at gameStart — closes the TOCTOU window where two
+        challenges both saw an empty _active and both got accepted. Stale
+        reservations (accepted but no gameStart within the TTL) are swept first
+        so a cancelled/lost accept cannot permanently consume a slot.
+        """
+        import time as _t
+        with self._lock():
+            now = _t.monotonic()
+            for cid in [c for c, ts in self._pending.items()
+                        if now - ts > self._pending_ttl]:
+                self._pending.pop(cid, None)
+                self._log(f"reservation {cid} expired (no gameStart in "
+                          f"{self._pending_ttl:.0f}s) - slot freed")
+            if len(self._active) + len(self._pending) >= self.cfg.max_concurrent_games:
+                return False
+            self._pending[challenge_id] = now
+            return True
+
+    def _cancel_reservation(self, challenge_id: str) -> None:
+        with self._lock():
+            self._pending.pop(challenge_id, None)
+
+    def _mark_active(self, game_id: str) -> bool:
+        """Reserve a game id; returns False if it is already being played."""
+        with self._lock():
+            # The game started: convert its reservation into an active game.
+            self._pending.pop(game_id, None)
             if game_id in self._active:
                 return False
             self._active.add(game_id)
@@ -801,13 +849,7 @@ class LichessBot:
                             challenger = (ch.get("challenger") or {}).get("id")
                             if challenger and challenger == self.bot_id:
                                 continue  # our own outgoing challenge echoing back
-                            if len(self._active) >= self.cfg.max_concurrent_games:
-                                self._log(f"declining {ch.get('id')}: busy "
-                                          f"({len(self._active)} active game(s))")
-                                self.decline_challenge(ch["id"])
-                            elif should_accept_challenge(ch, self.cfg):
-                                self.accept_challenge(ch["id"])
-                            else:
+                            if not should_accept_challenge(ch, self.cfg):
                                 tc = ch.get("timeControl") or {}
                                 self._log(f"declining {ch.get('id')}: "
                                           f"rated={ch.get('rated')} "
@@ -815,6 +857,23 @@ class LichessBot:
                                           f"tc={tc.get('type')} "
                                           f"limit={tc.get('limit')} inc={tc.get('increment')}")
                                 self.decline_challenge(ch["id"])
+                            elif not self._reserve_slot(ch["id"]):
+                                # active + already-accepted-pending fills the cap:
+                                # reserving at accept time (not gameStart) is what
+                                # stops two challenges from both slipping through.
+                                self._log(f"declining {ch.get('id')}: busy "
+                                          f"({len(self._active)} active + "
+                                          f"{len(self._pending)} pending)")
+                                self.decline_challenge(ch["id"])
+                            else:
+                                try:
+                                    self.accept_challenge(ch["id"])
+                                except Exception as e:  # noqa: BLE001
+                                    # Accept failed (challenge gone, network): free
+                                    # the slot immediately, don't wait for the TTL.
+                                    self._cancel_reservation(ch["id"])
+                                    self._log(f"accept {ch.get('id')} failed "
+                                              f"({e!r}); reservation freed")
                         elif etype == "gameStart":
                             self._start_game(event["game"]["id"])
             except Exception as e:

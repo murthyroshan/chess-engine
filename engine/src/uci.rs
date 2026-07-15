@@ -216,7 +216,15 @@ pub fn uci_loop() {
                     board = Board::startpos();
                     mi = 2;
                 } else if tokens[1] == "fen" {
-                    let fen = tokens[2..tokens.len().min(8)].join(" ");
+                    // The FEN is everything between "fen" and an optional
+                    // "moves" token — do NOT assume 6 fields. The halfmove and
+                    // fullmove counters are optional in a legal FEN; hardcoding
+                    // 6 fields (mi = 8) pulled "moves"/the first move into the
+                    // FEN string and then silently dropped the whole move list,
+                    // leaving the engine on the pre-move position.
+                    let fen_end = tokens.iter().position(|t| *t == "moves")
+                        .unwrap_or(tokens.len());
+                    let fen = tokens[2..fen_end].join(" ");
                     match Board::from_fen(&fen) {
                         Ok(b) => board = b,
                         Err(e) => {
@@ -224,7 +232,7 @@ pub fn uci_loop() {
                             continue;
                         }
                     }
-                    mi = 8;
+                    mi = fen_end;
                 }
                 history = vec![board.key];
                 if tokens.len() > mi && tokens[mi] == "moves" {
