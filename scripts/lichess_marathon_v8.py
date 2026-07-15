@@ -57,11 +57,26 @@ def _ladder_epoch_ms():
 # Ladder (2026-07-11 midday, user): MEDIUM ONLY. The HIGH experiment (2000-
 # 2400) went 0-1-1 in an hour - SEE's +72 is vs our old self, not vs 2200s.
 # Outgoing capped at 2000 again; LOW stays as the dry-band fallback.
-LOW_HI, MED_HI, PRO_HI = 1700, 2000, 2000
-# 2026-07-12 (user): warm up on 10 LOW games first ("for confidence"), then
-# MEDIUM is the diet (60/session). Tier order below checks LOW first until its
-# quota is met, then switches to MEDIUM for the rest of the session.
-LOW_NEED, MED_NEED, HIGH_NEED = 10, 60, 0
+# 2026-07-12 (user): nothing below 1500 - sub-1500 games teach us nothing
+# and barely move the rating. FLOOR applies to the pool, the low band and
+# the dry-band fallback alike.
+# 2026-07-12 eve (user): "if no-one accepts go for a bit lower ones" - the
+# 1700-2200 band went dry at peak (daily-cap + silent decliners). Two-stage
+# fallback: 2 declines -> 1500, 5 declines -> HARD_FLOOR. Only the *fallback*
+# reaches down there; the primary band is still 1700+.
+FLOOR = 1500        # first widening step (and the LOW band's own floor)
+HARD_FLOOR = 1350   # last resort when even 1500+ is silent
+LOW_HI, MED_HI, PRO_HI = 1700, 2200, 2200
+# 2026-07-12 (user): band widened to 1700-2200. The old 2000 ceiling was set
+# when we were 0-4-1 against 2000+; since then the soundness bundle (+161) and
+# the contempt fix landed, and today we have mated a 2000, a 1952 and a 1924.
+# The cap was also starving the pool at peak hours (popular bots hit lichess's
+# 100-games-per-day bot cap). LOW stays as the automatic fallback when the
+# band is dry.
+# 2026-07-12 (user): warm-up dropped - we're 8-0 and mating 1900s, the
+# confidence games have served their purpose. Straight to 1700-2200; the
+# 1500-1700 band survives only as the automatic dry-band fallback.
+LOW_NEED, MED_NEED, HIGH_NEED = 0, 60, 0
 
 # Outgoing-challenge time-control rotation: the bot now SENDS rapid and
 # classical too, not just blitz. Weighted toward blitz (most games per hour);
@@ -130,7 +145,9 @@ def fetch_pool():
             d = json.loads(line)
             name = d.get("username") or (d.get("id") or "")
             blitz = ((d.get("perfs") or {}).get("blitz") or {}).get("rating") or 0
-            if name and name.lower() != "yourfishbot" and 800 <= blitz <= PRO_HI:
+            # Pool reaches down to HARD_FLOOR so the dry-band fallback has
+            # somebody to call; band selection still starts at 1700.
+            if name and name.lower() != "yourfishbot" and HARD_FLOOR <= blitz <= PRO_HI:
                 out.append((name, blitz))
     except Exception as e:  # noqa: BLE001
         print(f"[marathon] pool fetch failed: {e!r}", flush=True)
@@ -318,7 +335,7 @@ while True:
     if high_n < HIGH_NEED and fresh(MED_HI, PRO_HI + 1):
         tier, lo, hi = "HIGH", MED_HI, PRO_HI + 1
     elif low_n < LOW_NEED:
-        tier, lo, hi = "LOW", 1000, LOW_HI
+        tier, lo, hi = "LOW", FLOOR, LOW_HI
     elif med_n < MED_NEED:
         tier, lo, hi = "MEDIUM", LOW_HI, MED_HI
     else:
@@ -337,8 +354,21 @@ while True:
         continue
 
     mid = (lo + min(hi, PRO_HI)) / 2
+    # 2026-07-12 (user): responsive fallback. The band-dry FILL below only fires
+    # once EVERY bot in the band is on cooldown, which takes ~10 declines. After
+    # 3 straight declines, widen down to FLOOR right away so a quiet band never
+    # stalls the session - the games are still 1500+, just not all 1700+.
+    if consec_fail >= 5:
+        band_lo = HARD_FLOOR
+    elif consec_fail >= 2:
+        band_lo = FLOOR
+    else:
+        band_lo = lo
+    if consec_fail in (2, 5):
+        print(f"[marathon] {consec_fail} declines in a row - widening down "
+              f"to {band_lo}", flush=True)
     # Prefer bots that actually accept us (learned + maia seed), then rating fit.
-    cands = sorted(fresh(lo, hi), key=lambda p: (_akey(p), abs(p[1] - mid)))
+    cands = sorted(fresh(band_lo, hi), key=lambda p: (_akey(p), abs(p[1] - mid)))
     # 2026-07-11 (user): exploration picks - bots we have never faced or
     # challenged try first, so the pool keeps widening instead of cycling the
     # same proven accepters every cooldown lap.
@@ -355,7 +385,7 @@ while True:
             cands = never + [p for p in cands if p not in never]
     fill = False
     if not cands:                     # band dry -> FILL from anyone eligible
-        cands = sorted(fresh(800, hi), key=lambda p: (_akey(p), -p[1]))
+        cands = sorted(fresh(HARD_FLOOR, hi), key=lambda p: (_akey(p), -p[1]))
         fill = bool(cands)
     if not cands:
         if time.time() - last_fetch > 180:
