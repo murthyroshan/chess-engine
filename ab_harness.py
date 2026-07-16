@@ -126,6 +126,11 @@ class UciEngine:
         self.name = name
         self.cmd = cmd
         self.last_info = ""   # final "info ... score ..." line of the last search
+        # Bestmove lines still OWED by `go`s we sent but that timed out before
+        # answering. Must be flushed (by count) before the next search so a
+        # late stale bestmove can't be returned as the next answer. See
+        # _flush_pending / bestmove (2026-07 stale-bestmove race).
+        self._pending = 0
         if os.name == "nt":
             # posix=False keeps backslashes in Windows paths intact, but leaves
             # surrounding quotes on tokens — strip matched quotes ourselves.
@@ -149,6 +154,12 @@ class UciEngine:
         try:
             self._send("uci")
             self._wait("uciok", 15)
+            # On a RAM-starved box two default-64MB engines can push the machine
+            # over the edge (2026-07-15: A/B killed with 344MB free). Let callers
+            # cap the TT via YOURFISH_HASH_MB; unset = engine default (unchanged).
+            hash_mb = os.environ.get("YOURFISH_HASH_MB")
+            if hash_mb:
+                self._send(f"setoption name Hash value {int(hash_mb)}")
             self._send("isready")
             self._wait("readyok", 15)
         except Exception:
@@ -191,28 +202,67 @@ class UciEngine:
         self._send("isready")
         self._wait("readyok", 15)
 
+    def _flush_pending(self, timeout=6.0):
+        """Consume bestmove lines still owed by a previously TIMED-OUT `go`.
+
+        A search that outran the caller's timeout is still running (or has just
+        finished) and still owes exactly one `bestmove` per unconsumed `go`.
+        Draining the queue by emptiness (the old approach) is a race: a stale
+        bestmove arriving just AFTER the drain but before the next search's is
+        silently taken as the next answer, and the engine then lags one ply for
+        the rest of the game (2026-07 stale-bestmove race). Instead we COUNT:
+        send `stop` (the engine joins the running search and prints its
+        bestmove promptly; a harmless no-op if it already finished and the line
+        is queued) and read until every owed bestmove is consumed. Bounded so a
+        genuinely dead engine RAISES (caller respawns) rather than hanging.
+        """
+        if self._pending <= 0:
+            return
+        try:
+            self._send("stop")
+        except Exception:
+            self._pending = 0
+            raise RuntimeError(f"engine '{self.name}' died before flush")
+        end = time.time() + timeout
+        while self._pending > 0 and time.time() < end:
+            try:
+                line = self._q.get(timeout=0.25)
+            except queue.Empty:
+                if self.proc.poll() is not None:
+                    self._pending = 0
+                    raise RuntimeError(f"engine '{self.name}' died during flush")
+                continue
+            if line.startswith("bestmove"):
+                self._pending -= 1
+        if self._pending > 0:
+            self._pending = 0
+            raise RuntimeError(f"engine '{self.name}' never flushed a stale search")
+
     def bestmove(self, moves_uci, depth=None, movetime=None, timeout=120.0,
                  start_fen=None):
         """Send the position (startpos + moves, or `start_fen` + moves) and
-        return the engine's bestmove UCI string, or None on timeout/no-move."""
-        # Drain any stale output first.
-        while not self._q.empty():
-            try:
-                self._q.get_nowait()
-            except queue.Empty:
-                break
+        return the engine's bestmove UCI string, or None on timeout/no-move.
+
+        Race-safe: any bestmove still owed by an earlier timed-out `go` is
+        flushed by COUNT first (see _flush_pending), so a late stale bestmove
+        can never be returned as the answer to this position. No-op flush in the
+        normal case where every prior go was cleanly answered.
+        """
+        self._flush_pending()
         pos = ("position startpos" if start_fen is None
                else f"position fen {start_fen}")
         if moves_uci:
             pos += " moves " + " ".join(moves_uci)
         self._send(pos)
         self._send("go " + (f"movetime {movetime}" if movetime else f"depth {depth}"))
+        self._pending += 1   # this go now owes exactly one bestmove
         end = time.time() + timeout
         while time.time() < end:
             try:
                 line = self._q.get(timeout=0.25)
             except queue.Empty:
                 if self.proc.poll() is not None:
+                    self._pending = 0
                     return None
                 continue
             if line.startswith("info") and " score " in line:
@@ -220,8 +270,11 @@ class UciEngine:
                 # lichess bot's !eval chat command); the harness ignores it.
                 self.last_info = line
             if line.startswith("bestmove"):
+                self._pending -= 1
                 parts = line.split()
                 return parts[1] if len(parts) > 1 else None
+        # Timed out: leave self._pending set so the owed bestmove is flushed by
+        # the NEXT call instead of leaking into it as a stale answer.
         return None
 
     def quit(self):

@@ -332,8 +332,10 @@ class UciEngineClient:
     already strips Windows path quotes, RAISES on a failed uci/readyok
     handshake (so play_game's spawn-time fallback actually fires for a wedged
     binary, not just a missing one), raises when the process has died, and
-    drains stale queue lines before each query (so a late bestmove from a
-    timed-out search can never be mistaken for the answer to the next one).
+    flushes bestmoves still OWED by a timed-out search before each query, by
+    count, so a late one cannot be mistaken for the answer to the next position.
+    That last one matters here specifically: our timeout is tight (movetime+4s),
+    so this wrapper is the caller that actually trips the race.
     The Python board remains the referee for turn/legality either way.
     """
 
