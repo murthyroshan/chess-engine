@@ -64,9 +64,9 @@ def _ladder_epoch_ms():
 # 1700-2200 band went dry at peak (daily-cap + silent decliners). Two-stage
 # fallback: 2 declines -> 1500, 5 declines -> HARD_FLOOR. Only the *fallback*
 # reaches down there; the primary band is still 1700+.
-FLOOR = 1500        # first widening step (and the LOW band's own floor)
-HARD_FLOOR = 1350   # last resort when even 1500+ is silent
-LOW_HI, MED_HI, PRO_HI = 1700, 2200, 2200
+FLOOR = 1600        # user 2026-07-19 (4th): floor 1600, ceiling 2100
+HARD_FLOOR = 1600   # user 2026-07-19: floor is 1600
+LOW_HI, MED_HI, PRO_HI = 1750, 2100, 2100
 # 2026-07-12 (user): band widened to 1700-2200. The old 2000 ceiling was set
 # when we were 0-4-1 against 2000+; since then the soundness bundle (+161) and
 # the contempt fix landed, and today we have mated a 2000, a 1952 and a 1924.
@@ -235,7 +235,7 @@ def _cooldown_accept(challenge, cfg=None):
 lb.should_accept_challenge = _cooldown_accept
 
 cfg = lb.BotConfig(engine_cmd=os.path.join("engine", "target", "release",
-                                           "yourfish.exe"),
+                                           "yourfish.exe") + " --nnue yf_sf5M_s284.nnue",
                    accept_rated=True, max_movetime_ms=4000,
                    max_concurrent_games=MAX_PAR, move_overhead_ms=500)
 bot = lb.LichessBot(token, cfg)

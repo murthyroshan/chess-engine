@@ -97,9 +97,23 @@ def main():
 
     corr_net = pearson(n, s)
     corr_hand = pearson(h, s)
+
+    # Scale diagnostics — corr is scale-INVARIANT, but the search runs on
+    # absolute centipawns, so a wrong scale plays badly at high corr.
+    def slope(xs, ys):  # regression ys ~ m*xs (through means)
+        n_ = len(xs); mx = sum(xs) / n_; my = sum(ys) / n_
+        vx = sum((x - mx) ** 2 for x in xs)
+        return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / vx if vx else float("nan")
+    net_slope = slope(s, n)   # net_cp ~ net_slope * sf_cp
+    hand_slope = slope(s, h)
+    absratio_net = (sum(abs(v) for v in n) / len(n)) / max(1e-9, sum(abs(v) for v in s) / len(s))
+    absratio_hand = (sum(abs(v) for v in h) / len(h)) / max(1e-9, sum(abs(v) for v in s) / len(s))
+
     print(f"positions scored : {len(s)}")
     print(f"corr(net, SF)        = {corr_net:.3f}")
     print(f"corr(handcrafted,SF) = {corr_hand:.3f}   <- the bar")
+    print(f"slope net~SF  = {net_slope:.3f}   (1.0 = matched cp scale)   mean|net|/mean|SF| = {absratio_net:.3f}")
+    print(f"slope hand~SF = {hand_slope:.3f}                             mean|hand|/mean|SF| = {absratio_hand:.3f}")
     print()
     if corr_net >= corr_hand:
         print(f"=== net CLEARS the bar by {corr_net - corr_hand:+.3f} — worth a game A/B ===")

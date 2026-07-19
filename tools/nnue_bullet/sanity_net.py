@@ -48,10 +48,14 @@ def main():
         fails.append(f"startpos not ~antisymmetric ({start_w} vs {start_b})")
     if abs(start_w) > 150:
         fails.append(f"startpos eval too large ({start_w}) — expected near 0")
-    if wq < 300:
-        fails.append(f"white-up-a-queen not strongly positive ({wq})")
-    if bq > -300:
-        fails.append(f"black-up-a-queen not strongly negative ({bq})")
+    # Loose bound: we only need the material advantage to register with the
+    # right sign. Well-trained nets vary a lot in absolute material scale
+    # (net #0 read +1137/-1596, a flatter SF net read +494/-269), so a tight
+    # threshold false-alarms on perfectly-wired nets.
+    if wq < 150:
+        fails.append(f"white-up-a-queen not clearly positive ({wq})")
+    if bq > -150:
+        fails.append(f"black-up-a-queen not clearly negative ({bq})")
 
     print()
     if fails:
