@@ -1,0 +1,61 @@
+# Stockfish-labeled NNUE training data, generated on a GitHub runner instead of
+# the laptop. Free Linux runners (~4 cores, 6h cap) run tools/nnue_bullet/sf_label.py
+# and upload the result as an artifact you download and feed to bullet on Colab.
+#
+# Manual trigger: Actions tab -> "nnue-sf-datagen" -> Run workflow (set inputs).
+# The output is bullet text (`FEN | white_cp | wdl`) with a TRUE-outcome WDL.
+name: nnue-sf-datagen
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_rows:
+        description: "positions to generate"
+        default: "1000000"
+      sf_depth:
+        description: "Stockfish search depth for labels"
+        default: "10"
+      workers:
+        description: "parallel SF workers (runner has ~4 cores)"
+        default: "3"
+      max_seconds:
+        description: "hard time cap in seconds (runner limit ~6h = 21600)"
+        default: "18000"
+
+jobs:
+  datagen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350   # just under the 6h public-runner ceiling
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Stockfish
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y stockfish
+          echo "stockfish at: $(which stockfish)"
+          printf 'uci\nquit\n' | stockfish | grep -m1 uciok && echo "stockfish responds OK"
+
+      - name: Generate SF-labeled data
+        run: |
+          python tools/nnue_bullet/sf_label.py \
+            --sf "$(which stockfish)" \
+            --out yf_sf_actions.txt \
+            --max-rows ${{ github.event.inputs.max_rows }} \
+            --sf-depth ${{ github.event.inputs.sf_depth }} \
+            --workers ${{ github.event.inputs.workers }} \
+            --max-seconds ${{ github.event.inputs.max_seconds }}
+          echo "----- summary -----"
+          wc -l yf_sf_actions.txt
+          head -3 yf_sf_actions.txt
+
+      - name: Upload dataset artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yf-sf-dataset
+          path: yf_sf_actions.txt
+          retention-days: 7
