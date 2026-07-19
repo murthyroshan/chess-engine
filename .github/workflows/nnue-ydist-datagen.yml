@@ -20,8 +20,8 @@ on:
         description: "Stockfish label depth"
         default: "10"
       workers:
-        description: "parallel self-play workers (runner ~4 cores)"
-        default: "3"
+        description: "parallel self-play workers (runner 4 cores)"
+        default: "4"
       max_seconds:
         description: "hard time cap (runner limit ~6h = 21600)"
         default: "18000"

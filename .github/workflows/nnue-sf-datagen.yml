@@ -16,8 +16,8 @@ on:
         description: "Stockfish search depth for labels"
         default: "10"
       workers:
-        description: "parallel SF workers (runner has ~4 cores)"
-        default: "3"
+        description: "parallel SF workers (runner has 4 cores)"
+        default: "4"
       max_seconds:
         description: "hard time cap in seconds (runner limit ~6h = 21600)"
         default: "18000"
