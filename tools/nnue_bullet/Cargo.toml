@@ -1,0 +1,21 @@
+# Standalone bullet training crate. Built and run ON COLAB (needs CUDA), never
+# on the local box. The bullet revision is PINNED so train.rs matches its API;
+# bump it deliberately and re-diff train.rs against that revision's
+# examples/simple.rs. See COLAB.md.
+[package]
+name = "yf-nnue-train"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Pin to a known revision. If train.rs stops compiling, update this rev AND
+# re-derive train.rs from the matching examples/simple.rs.
+bullet_lib = { git = "https://github.com/jw1912/bullet", rev = "main" }
+
+[[bin]]
+name = "yf-nnue-train"
+path = "train.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
