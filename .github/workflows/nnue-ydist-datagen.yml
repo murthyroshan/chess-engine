@@ -1,0 +1,68 @@
+# Search-distribution NNUE data, generated in the cloud (no local box needed).
+# YourFish self-plays with its DEPLOYED net; Stockfish labels the quiet positions
+# it reaches (the deployment distribution). Output is bullet text uploaded as an
+# artifact. Trigger: Actions -> "nnue-ydist-datagen" -> Run workflow.
+name: nnue-ydist-datagen
+
+on:
+  workflow_dispatch:
+    inputs:
+      net:
+        description: "net YourFish self-plays with (repo path)"
+        default: "yf_sf5M_s284.nnue"
+      max_rows:
+        description: "positions to generate"
+        default: "1000000"
+      yf_movetime:
+        description: "YourFish think ms/move (distribution; keep low)"
+        default: "80"
+      sf_depth:
+        description: "Stockfish label depth"
+        default: "10"
+      workers:
+        description: "parallel self-play workers (runner ~4 cores)"
+        default: "3"
+      max_seconds:
+        description: "hard time cap (runner limit ~6h = 21600)"
+        default: "18000"
+
+jobs:
+  ydist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Stockfish
+        run: |
+          sudo apt-get update && sudo apt-get install -y stockfish
+          printf 'uci\nquit\n' | stockfish | grep -m1 uciok && echo "stockfish OK"
+
+      - name: Build YourFish
+        run: |
+          cd engine && cargo build --release
+          ls -la target/release/yourfish
+
+      - name: Generate search-distribution data
+        run: |
+          python tools/nnue_bullet/sf_ydist_datagen.py \
+            --yf engine/target/release/yourfish \
+            --net "${{ github.event.inputs.net }}" \
+            --sf "$(which stockfish)" \
+            --out yf_ydist.txt \
+            --max-rows ${{ github.event.inputs.max_rows }} \
+            --yf-movetime ${{ github.event.inputs.yf_movetime }} \
+            --sf-depth ${{ github.event.inputs.sf_depth }} \
+            --workers ${{ github.event.inputs.workers }} \
+            --max-seconds ${{ github.event.inputs.max_seconds }}
+          echo "----- summary -----"; wc -l yf_ydist.txt; head -3 yf_ydist.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yf-ydist-dataset
+          path: yf_ydist.txt
+          retention-days: 7
