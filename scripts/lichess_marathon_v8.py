@@ -64,9 +64,14 @@ def _ladder_epoch_ms():
 # 1700-2200 band went dry at peak (daily-cap + silent decliners). Two-stage
 # fallback: 2 declines -> 1500, 5 declines -> HARD_FLOOR. Only the *fallback*
 # reaches down there; the primary band is still 1700+.
-FLOOR = 1600        # user 2026-07-19 (4th): floor 1600, ceiling 2100
-HARD_FLOOR = 1600   # user 2026-07-19: floor is 1600
-LOW_HI, MED_HI, PRO_HI = 1750, 2100, 2100
+FLOOR = 1500        # user 2026-07-19 (5th): lower for acceptance, 1500-2000
+HARD_FLOOR = 1500   # user 2026-07-19: floor is 1500
+# 2026-07-21 (user): ceiling 2100 -> 2200. The yfT80 net shipped (+203 Elo over
+# the old champion) and the old 2050-2100 wall broke immediately: 5-0 post-deploy
+# including MATES vs frostwolf-r (2062) and Boosted_Maia_1900 (2092) in blitz.
+# The 2100 cap now under-matches us, so raise both the outgoing band and the
+# incoming cap to 2200.
+LOW_HI, MED_HI, PRO_HI = 1800, 2200, 2200
 # 2026-07-12 (user): band widened to 1700-2200. The old 2000 ceiling was set
 # when we were 0-4-1 against 2000+; since then the soundness bundle (+161) and
 # the contempt fix landed, and today we have mated a 2000, a 1952 and a 1924.
