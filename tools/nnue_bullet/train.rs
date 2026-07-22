@@ -29,15 +29,18 @@ fn main() {
         .dual_perspective()
         .inputs(Chess768)
         .optimiser(AdamW)
+        // YF: sigmoid-MSE value loss (matches bullet's simple.rs; newer bullet
+        // requires the loss to be set explicitly).
+        .loss_fn(|output, target| output.sigmoid().squared_error(target))
         // YF: save the quantised net as a flat i16 blob in EXACTLY this order —
         // pack_net.py prepends the YFNNUE2 header and the Rust engine loads it.
         // l0 weight is written feature-major (row per input feature); l1 weight
         // is [stm block | nstm block] to match the concat order below.
         .save_format(&[
-            SavedFormat::id("l0w").quantise::<i16>(QA as i32),
-            SavedFormat::id("l0b").quantise::<i16>(QA as i32),
-            SavedFormat::id("l1w").quantise::<i16>(QB as i32),
-            SavedFormat::id("l1b").quantise::<i16>((QA as i32) * (QB as i32)),
+            SavedFormat::id("l0w").quantise::<i16>(QA),
+            SavedFormat::id("l0b").quantise::<i16>(QA),
+            SavedFormat::id("l1w").quantise::<i16>(QB),
+            SavedFormat::id("l1b").quantise::<i16>((QA as i32 * QB as i32) as i16),
         ])
         .build(|builder, stm_inputs, ntm_inputs| {
             // (768 -> HIDDEN) shared feature transformer, applied to both
@@ -52,16 +55,16 @@ fn main() {
         });
 
     let schedule = TrainingSchedule {
-        net_id: "yf768x256".to_string(),
+        net_id: "yf7M".to_string(),
         eval_scale: SCALE,
         steps: TrainingSteps {
             batch_size: 16_384,
             batches_per_superbatch: 6_104,
             start_superbatch: 1,
-            end_superbatch: 40, // YF: raise for larger datasets.
+            end_superbatch: 300, // YF: 7.2M dataset (4.85M SF + 2.35M ydist); ~champion compute.
         },
         wdl_scheduler: wdl::ConstantWDL { value: 0.5 }, // YF: 0.5 = balance eval & game result.
-        lr_scheduler: lr::StepLR { start: 0.001, gamma: 0.1, step: 18 },
+        lr_scheduler: lr::StepLR { start: 0.001, gamma: 0.3, step: 120 },
         save_rate: 10,
     };
 

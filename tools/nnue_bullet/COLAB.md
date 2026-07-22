@@ -1,120 +1,161 @@
-# Training YourFish's NNUE on a free Colab / Kaggle GPU
+# Training YourFish's NNUE on Kaggle (proven runbook)
 
-This box has no NVIDIA GPU, so training happens in the cloud. The plan is two
-nets:
+This box has no NVIDIA GPU, so training happens in the cloud. **Kaggle, not Colab** —
+Kaggle mounts huge public datasets read-only next to the GPU (no download), and its
+"Save & Run All" produces a *headless* run that survives you closing the laptop.
+Colab has neither, and every Colab/interactive attempt here died on disconnect.
 
-* **Net #0 — pipeline validation.** Train on our existing self-play data. Goal:
-  prove the whole loop (train → export → load → play) works end-to-end for the
-  first time. It will probably be *weaker* than the handcrafted eval — that's
-  fine, it's the proof-of-life.
-* **Net #1 — competitive.** Train on Stockfish-labeled data (much stronger
-  signal). This is the one that should beat the 0.902 handcrafted bar.
-
-Everything the engine needs to load a net is already proven bit-exact
-(`crosscheck.py`). What Colab produces is just the weights.
+Result of this runbook: `yfT80` (Chess768 768->256, trained on the linrock T80
+binpack) beat the previous champion by **+203 Elo [+160,+253]** over 300 games and
+was deployed 2026-07-21.
 
 ---
 
-## 0. One-time: get a GPU runtime
+## RULE 0 — never run interactively
 
-* **Colab:** Runtime → Change runtime type → **T4 GPU**.
-* **Kaggle:** Notebook → Settings → Accelerator → **GPU T4 x2**.
+An interactive Kaggle session is tied to your browser. Laptop sleep, a page
+refresh, or ~40-60 min of disconnect and Kaggle **reclaims the session**;
+`/kaggle/working` is wiped and the run is gone. This killed four attempts,
+including one that reached superbatch 291/300.
 
-Confirm: `!nvidia-smi` shows a GPU.
+**Always finish with `Save Version -> "Save & Run All (Commit)"`.** That launches a
+separate headless run on Kaggle's servers that finishes regardless of your laptop.
 
-## 1. Install Rust + clone bullet (pinned)
+---
 
-```bash
+## 1. Create the notebook (with the dataset pre-attached)
+
+Open the dataset page and click **"New Notebook"** — the dataset comes attached,
+which avoids hunting for "Add Input":
+
+* T80 oct2022 (~68 GB binpack, CC0):
+  <https://www.kaggle.com/datasets/linrock/nn-335a9b2d8a80-t80-oct2022-bestmove>
+* Other/newer months: <https://www.kaggle.com/linrock/datasets>
+
+Datasets are **mounted**, never downloaded to your machine.
+
+## 2. Set three things BEFORE committing
+
+In the right panel (`Session options`; on a narrow screen zoom out with
+`Ctrl -` or the panel is hidden):
+
+* **Accelerator -> GPU T4 x2**
+* **Internet -> On**  (needed for rustup + `git clone bullet`)
+* **Input -> the T80 dataset** listed under DATASETS
+
+> The notebook's *draft* metadata often shows `accelerator: none`,
+> `isInternetEnabled: false`, `dataSources: []` even when the panel is set —
+> that's a stale-autosave artifact. The **commit reads the live panel state**, so
+> what matters is that these are set in the panel when you hit Save & Run All.
+> Verify afterwards on the *version*, not the draft (step 5).
+
+## 3. Three cells
+
+**Cell 1 — Rust + bullet + CUDA env**
+
+```python
 !curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-import os; os.environ["PATH"] += ":" + os.path.expanduser("~/.cargo/bin")
-
-# PIN a bullet revision. Record whatever you use back into Cargo.toml `rev`.
-!git clone https://github.com/jw1912/bullet
-%cd bullet
-!git log -1 --format="pinned bullet %H"
+import os, glob
+os.environ["PATH"] += ":" + os.path.expanduser("~/.cargo/bin")
+# /usr/local/cuda can be a dangling symlink when the accelerator is off; pick a
+# dir that really contains nvcc.
+cuda = next((c for c in (["/usr/local/cuda", "/usr/local/cuda-12.8", "/usr/local/cuda-12"]
+                          + sorted(glob.glob("/usr/local/cuda-*")))
+             if os.path.exists(os.path.join(c, "bin", "nvcc"))), "/usr/local/cuda")
+os.environ["CUDA_PATH"] = cuda
+# libcuda.so lives with the DRIVER, not the toolkit, and the toolkit's stubs/ dir
+# is empty here -> without this the link fails with `unable to find library -lcuda`.
+os.environ["RUSTFLAGS"] = "-L/usr/local/nvidia/lib64"
+os.environ["LD_LIBRARY_PATH"] = "/usr/local/nvidia/lib64:" + os.environ.get("LD_LIBRARY_PATH", "")
+%cd /kaggle/working
+!test -d bullet || git clone https://github.com/jw1912/bullet
+print("ENV OK | CUDA_PATH:", os.environ["CUDA_PATH"])
 ```
 
-> **API drift guard:** open `bullet/examples/simple.rs` and diff it against our
-> `train.rs`. The only intended differences are the four `YF:` edits (hidden
-> size 256, `save_format`, `wdl`, data path). If a method name in `train.rs`
-> doesn't match the example, copy the example and re-apply those four edits.
+**Cell 2 — write `Cargo.toml` + `train.rs`** (see `train.rs` in this directory for
+the canonical body; the knobs are `HIDDEN`, `net_id`, `end_superbatch`). Key points
+baked in:
 
-## 2. Upload our files
+* `bullet_lib` pinned to `rev = "cebc78a093d92cbc87e56cfef049184c225270b0"` with
+  `features = ["cuda"]` — **without the `cuda` feature bullet builds a MockGPU that
+  panics at the first gradient step.**
+* `.loss_fn(|output, target| output.sigmoid().squared_error(target))` — newer bullet
+  *requires* an explicit loss; omitting it panics with "Loss function not specified!".
+* `quantise::<i16>(QA)` takes an **i16** multiplier (older code passed `QA as i32`
+  and no longer compiles).
+* Data comes straight off the mounted binpack — no conversion, no disk:
+  `SfBinpackLoader::new(path, 1024, 4, |_| true)`.
 
-Upload `train.rs`, `Cargo.toml`, `pack_net.py`, `yfnnue.py`, `sanity_net.py`
-(and, for net #0, the converted data — see step 3).
+**Cell 3 — build + train**
 
-## 3. Data
-
-### Net #0 — our self-play data (run the converter locally first)
-
-On the local box:
-```bash
-python tools/nnue_bullet/csv_to_bullet_text.py \
-    training_data_e7.csv training_data_e2.csv training_data_rs.csv \
-    training_data_quiet.csv training_data.csv \
-    --out yf_selfplay.txt
-```
-Upload `yf_selfplay.txt` to Colab, then convert text → binary bulletformat with
-bullet's own converter (this guarantees the exact 32-byte layout):
-```bash
-# bulletformat ships a text->bin convert utility; exact invocation is printed by:
-!cargo run --release --bin convert -- --help   # inside the bullet/bulletformat tree
-# Typical: convert  --input yf_selfplay.txt  --output data/yf.bin  --format text
-```
-
-### Net #1 — Stockfish-labeled data (stronger)
-
-Two options, pick one:
-* **Label with Stockfish** (we have SF vendored) — `sf_label.py`. It Stockfish-
-  self-plays and stamps each quiet sample with the game's TRUE result (the WDL
-  the old pipeline never had), emitting bullet text directly. Run it locally
-  (bot stopped — one SF instance is memory-safe), then the same text→bin convert.
-  On Windows the SF path MUST be absolute:
-  ```bash
-  python tools/nnue_bullet/sf_label.py \
-      --sf "$(pwd -W)/tools/stockfish/stockfish/stockfish-windows-x86-64-avx2.exe" \
-      --out data/yf_sf.txt --max-rows 2000000 --max-seconds 36000 \
-      --sf-depth 10 --workers 2
-  ```
-  ~depth-10 SF on this 2-core i3 is the throughput ceiling; run it overnight.
-* **Use an open bullet-format dataset** (Stockfish binpacks / Leela data). Point
-  `DirectSequentialDataLoader` at it — no local data-gen. Fastest to a strong
-  net; costs nothing on this box.
-
-## 4. Train
-
-```bash
-%cd /content   # dir holding train.rs + Cargo.toml + data/yf.bin
+```python
+%cd /kaggle/working
 !cargo run --release
 ```
-Watch the loss fall. 40 superbatches on ~1M positions is minutes on a T4; scale
-`end_superbatch` up with more data.
 
-## 5. Export → YFNNUE2
+## 4. Commit
 
-`save_format` in `train.rs` writes a flat quantised i16 blob. Repack it:
+**Save Version -> "Save & Run All (Commit)" -> Save.** Do *not* bother running the
+cells interactively first; the commit runs them fresh anyway.
+
+## 5. Verify before walking away
+
+Open the **new version** (Version History) and confirm:
+
+* status shows **Running...** (a broken run dies in seconds — e.g. "Cancelled after
+  0 seconds")
+* Logs reach `Training on Tesla T4` and a `superbatch 1 | ... loss` line
+* the version's metadata shows `accelerator: gpu`, `isInternetEnabled: true`,
+  `dataSources: [...]`
+
+Then close the laptop. Nothing local can stop it.
+
+**Measured timings** (300 superbatches, batch 16384, 6104 batches/superbatch):
+
+| net | wall clock |
+| --- | --- |
+| `768 -> 256` | **5 h 44 m** (20644 s) |
+| `768 -> 512` | ~8-11 h (loader-bound, so less than 2x) |
+
+Limits: **~12 h per session**, **30 GPU-h/week**, 20 GB output.
+
+## 6. Collect the net
+
+Version -> **Output** -> `checkpoints/<net_id>-final/quantised.bin` -> download.
+(`save_rate: 10` also leaves checkpoints every 10 superbatches — a run that dies at
+sb 291 still has a usable sb 290 net, *if* the session wasn't reclaimed.)
+
+## 7. Back on the box
+
 ```bash
-!python pack_net.py --raw checkpoints/yf768x256-final/quantised.bin \
-                    --hidden 256 --out yf768x256.nnue
+python tools/nnue_bullet/pack_net.py --raw <downloaded>.bin --hidden 256 --out NEW.nnue
+# sanity_net needs ABSOLUTE paths on Windows (relative + forward slashes -> WinError 2)
+python tools/nnue_bullet/sanity_net.py "<abs>\engine\target\release\yourfish.exe" "<abs>\NEW.nnue"
+python net_ab_pipeline.py NEW.nnue      # gate 100g -> full 300g -> deploy iff elo_lo>0
 ```
-(If the sanity check in step 6 fails, re-run with `--transpose-l0`.)
 
-Download `yf768x256.nnue`.
+`pack_net.py` warns "expected 394754 bytes, got 394816" — **harmless**: this bullet
+version writes 62 trailing bytes that `pack_net` ignores by position. The deployed
+champion has the identical size.
 
-## 6. Verify the export (back on the local box)
+---
 
-```bash
-# build a release engine into an isolated target (never touches the live binary)
-cd engine && CARGO_TARGET_DIR=target_nnue cargo build --release && cd ..
-python tools/nnue_bullet/sanity_net.py \
-    engine/target_nnue/release/yourfish.exe  yf768x256.nnue
-```
-PASS means the net is wired correctly (startpos ~0 and antisymmetric, material
-advantages have the right sign). Only then move to the A/B.
+## Variations
 
-## 7. A/B vs the handcrafted eval
+**More / newer data.** Attach a different `test80-...binpack` and *remove the old
+input* (Cell 2 does `glob(...)[0]`), or select explicitly. Never try to merge
+binpacks on Kaggle — each is 40-68 GB and the working disk can't hold the result.
+Note we are not data-starved: 300 superbatches already re-passes the existing
+billion-plus positions many times, so a wider net usually beats more data.
 
-Use the existing harness: net build (`--nnue yf768x256.nnue`) vs the handcrafted
-build (no `--nnue`). Gate on the corr-vs-Stockfish metric first (30s, cheap),
-then a full game A/B if corr clears the 0.902 handcrafted bar.
+**Bigger net (HL-512).** Set `const HIDDEN: usize = 512;` and a new `net_id`, and
+pack with `--hidden 512`. **The engine must match**: `engine/src/nnue.rs` has
+`pub const HIDDEN: usize = 256;` and `load_nnue` hard-rejects a mismatched net
+("architecture mismatch (768x512, expected 768x256)"). Build the 512 engine into a
+separate `CARGO_TARGET_DIR` so the live binary keeps running, and A/B the whole
+system (512 engine + 512 net) against the live one — a wider net costs eval speed,
+and this engine is depth-limited, so the honest test is end-to-end.
+
+**Longer runs.** `lr::StepLR { gamma: 0.3, step: 120 }` decays to ~8e-6 by
+superbatch 600; if you raise `end_superbatch`, raise `step` with it or the extra
+hours learn nothing.
