@@ -60,6 +60,17 @@ fn main() {
             std::process::exit(2);
         }
     }
+    // A/B toggles: bridge a CLI flag to the search/nnue cached env switches, so
+    // the same binary can supply both arms of a match via --base-args. Set here
+    // (single-threaded, before any search) so the one-time cached probe sees it.
+    if let Some(i) = args.iter().position(|a| a == "--no-corr") {
+        std::env::set_var("YF_NO_CORR", "1");
+        args.remove(i);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--no-avx2") {
+        std::env::set_var("YF_NO_AVX2", "1");
+        args.remove(i);
+    }
     match args.first().map(String::as_str) {
         None | Some("uci") => yourfish::uci::uci_loop(),
         Some("perft") => {

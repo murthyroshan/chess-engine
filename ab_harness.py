@@ -122,7 +122,13 @@ OPENINGS = load_openings()
 class UciEngine:
     """Minimal UCI driver for one engine subprocess."""
 
-    def __init__(self, cmd: str, name: str):
+    def __init__(self, cmd: str, name: str, env: dict = None):
+        # `env`: extra environment variables for THIS engine process only, merged
+        # over the parent's. Needed for one-binary A/Bs, where both arms are the
+        # same exe and the feature under test is toggled by a runtime kill switch
+        # (YF_NO_IIR, YF_NO_CORR, YF_NO_AVX2). Those switches are read once and
+        # cached per process, so the value must be set at spawn time. Default
+        # None = inherit unchanged, so existing callers are unaffected.
         self.name = name
         self.cmd = cmd
         self.last_info = ""   # final "info ... score ..." line of the last search
@@ -147,6 +153,7 @@ class UciEngine:
             args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, bufsize=1,
             cwd=_HERE,
+            env=(dict(os.environ, **env) if env else None),
             creationflags=0x08000000 if os.name == "nt" else 0,
         )
         self._q: "queue.Queue[str]" = queue.Queue()
