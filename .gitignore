@@ -94,7 +94,24 @@ lichess_token.txt
 
 # ── Rust engine build artifacts ───────────────
 # (Cargo.lock IS committed — binary crate convention)
+# target_* covers the per-experiment build dirs (target_iir, target_see, …):
+# each A/B builds its arm into its own CARGO_TARGET_DIR so the live binary is
+# never overwritten by an unproven build.
 engine/target/
-engine/target_dev/
+engine/target_*/
 weights*.bin
 accept_scores.json
+
+# ── Local experiment artifacts ────────────────
+# Training datasets, raw trainer output, engine backups and bot runtime state.
+# All regenerable or machine-local; the shipped net itself IS committed.
+data_ydist/
+*_quantised.bin
+*.bak256
+*.bak_pre*
+scripts/marathon_state.json
+book_*.txt
+_probe.txt
+scratchpad_holdout.txt
+yf_selfplay.txt
+yf_sf_*.txt
