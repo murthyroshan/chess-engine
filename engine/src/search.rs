@@ -18,6 +18,73 @@ use crate::tt::*;
 
 pub const MAX_KILLERS_PLY: usize = 64;
 
+// Correction history: a per-(side, pawn-structure) running estimate of how far
+// the raw static eval sits from the eventual search score. It sharpens the
+// static eval that RFP/futility prune on, buying a little effective depth. The
+// table is EMA-updated from resolved (quiet, out-of-check) nodes. 2^14 buckets
+// per side, indexed by a Zobrist hash of just the pawns.
+const CORR_SIZE: usize = 1 << 14;
+const CORR_GRAIN: i32 = 256; // stored value = correction_cp * GRAIN
+const CORR_WSCALE: i32 = 256; // EMA denominator (weight = min(depth+1, 16))
+const CORR_LIMIT: i32 = 64 * CORR_GRAIN; // clamp correction to +/-64cp
+
+/// `YF_NO_CORR=1` disables correction history (for the A/B: one binary, both
+/// arms). Cached so the per-node check is a trivial atomic load.
+#[inline(always)]
+fn use_corr() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHE: AtomicU8 = AtomicU8::new(u8::MAX);
+    let c = CACHE.load(Ordering::Relaxed);
+    if c != u8::MAX {
+        return c == 1;
+    }
+    let on = std::env::var_os("YF_NO_CORR").is_none();
+    CACHE.store(on as u8, Ordering::Relaxed);
+    on
+}
+
+// Internal iterative reductions. A node with no TT move has never been searched
+// (or its entry was overwritten), so we have no idea which move is best and move
+// ordering falls back to MVV-LVA/history guesswork. A badly ordered node is
+// expensive and its result is unreliable, so rather than pay full depth for it,
+// search it one ply shallower — the subtree fills the TT with a best move, and
+// the next visit (via re-search or the next iteration of iterative deepening)
+// gets proper ordering. Trades a little accuracy at ordering-blind nodes for
+// depth everywhere else, which is the right side of the trade on a
+// depth-limited engine.
+const IIR_MIN_DEPTH: i32 = 4; // below this the subtree is too cheap to be worth it
+const IIR_REDUCTION: i32 = 1;
+
+/// `YF_NO_IIR=1` disables internal iterative reductions (for the A/B: one
+/// binary, both arms). Cached so the per-node check is a trivial atomic load.
+#[inline(always)]
+fn use_iir() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHE: AtomicU8 = AtomicU8::new(u8::MAX);
+    let c = CACHE.load(Ordering::Relaxed);
+    if c != u8::MAX {
+        return c == 1;
+    }
+    let on = std::env::var_os("YF_NO_IIR").is_none();
+    CACHE.store(on as u8, Ordering::Relaxed);
+    on
+}
+
+/// Zobrist hash of only the pawns — the correction-history bucket key. Pawn
+/// structure is stable and correlates strongly with static-eval bias, so it
+/// generalizes across the many positions sharing one pawn skeleton.
+#[inline]
+fn pawn_key(board: &Board) -> u64 {
+    let mut k = 0u64;
+    for s in 20..100usize {
+        let p = board.mailbox[s];
+        if p == WP || p == BP {
+            k ^= ZOB.pieces[zob_piece_index(p)][s];
+        }
+    }
+    k
+}
+
 // ------------------------------------------------------------ time control ---
 
 #[derive(Clone)]
@@ -68,6 +135,8 @@ pub struct SearchState {
     /// driver re-searches with previous best moves listed here). Set per
     /// `go`; empty everywhere else.
     pub excluded: Vec<MoveKey>,
+    /// Correction history: [side][pawn_key bucket] -> eval bias, EMA-learned.
+    corr: Box<[[i32; CORR_SIZE]; 2]>,
 }
 
 #[inline(always)]
@@ -99,6 +168,7 @@ impl SearchState {
             report: false,
             acc: None,
             excluded: Vec::new(),
+            corr: Box::new([[0; CORR_SIZE]; 2]),
         }
     }
 
@@ -117,13 +187,34 @@ impl SearchState {
             report: false,
             acc: None,
             excluded: Vec::new(),
+            corr: Box::new([[0; CORR_SIZE]; 2]),
         }
     }
 
     pub fn reset_killers_and_history(&mut self) {
         self.killers = [[None; 2]; MAX_KILLERS_PLY];
         *self.history = [[0; 120]; 13];
+        for row in self.corr.iter_mut() {
+            row.fill(0);
+        }
         self.nodes = 0;
+    }
+
+    /// Learned eval correction (centipawns) for this side + pawn structure.
+    #[inline(always)]
+    fn corr_get(&self, side_idx: usize, pk: u64) -> i32 {
+        self.corr[side_idx][(pk as usize) & (CORR_SIZE - 1)] / CORR_GRAIN
+    }
+
+    /// EMA-update the correction toward `diff` (search_score - raw_static_eval,
+    /// stm-relative cp). Higher depth = more trusted = larger step (capped).
+    #[inline(always)]
+    fn corr_update(&mut self, side_idx: usize, pk: u64, depth: i32, diff: i32) {
+        let entry = &mut self.corr[side_idx][(pk as usize) & (CORR_SIZE - 1)];
+        let target = (diff * CORR_GRAIN).clamp(-CORR_LIMIT, CORR_LIMIT);
+        let w = (depth + 1).min(16);
+        *entry = (*entry * (CORR_WSCALE - w) + target * w) / CORR_WSCALE;
+        *entry = (*entry).clamp(-CORR_LIMIT, CORR_LIMIT);
     }
 
     fn store_killer(&mut self, mk: MoveKey, ply: usize) {
@@ -435,10 +526,30 @@ fn alphabeta(
     if in_check {
         depth += 1; // check extension (the only extension, as in Python)
     }
-    let static_eval = {
+    // Internal iterative reductions: no TT move here means move ordering is
+    // blind, so don't spend full depth on it. Applied after the check extension
+    // so an in-check node keeps the ply the extension just granted it (ordering
+    // matters far less in check — the reply set is tiny and forced). The
+    // reduced depth deliberately flows into RFP/futility below: this node really
+    // is being searched shallower, and their margins should reflect that.
+    if use_iir() && !in_check && tt_move.is_none() && depth >= IIR_MIN_DEPTH {
+        depth -= IIR_REDUCTION;
+    }
+    let raw_static_eval = {
         let top = state.acc.as_ref().map(|a| a.top());
         crate::eval::evaluate_acc(board, top, false, state.contempt)
     } * board.side as i32;
+    // Correction history sharpens the pruning eval. Only out of check (RFP and
+    // futility, its consumers, are already gated on !in_check) and away from
+    // mate range, where a learned centipawn bias is meaningless.
+    let corr_on = use_corr();
+    let side_idx = if board.side == 1 { 0 } else { 1 };
+    let corr_pk = if corr_on && !in_check { pawn_key(board) } else { 0 };
+    let static_eval = if corr_on && !in_check && raw_static_eval.abs() < MATE_BOUND {
+        (raw_static_eval + state.corr_get(side_idx, corr_pk)).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+    } else {
+        raw_static_eval
+    };
 
     // Reverse futility pruning (static null move): at shallow depth, if the
     // static eval already clears beta by a wide margin, a quiet reply almost
@@ -476,6 +587,7 @@ fn alphabeta(
     let mut legal_found = false;
     let mut quiet_futility_pruned = false;
     let mut best_move_so_far: Option<MoveKey> = None;
+    let mut best_was_quiet = false;
     let original_alpha = alpha;
     let generated = generate_moves(board);
     let ordered = order_moves(state, board, generated, tt_move, ply.min(i32::MAX) as usize);
@@ -536,12 +648,18 @@ fn alphabeta(
         if score > alpha {
             alpha = score;
             best_move_so_far = Some(move_key(&m));
+            best_was_quiet = is_quiet;
         }
         if alpha >= beta {
             if is_quiet {
                 let mk = move_key(&m);
                 state.store_killer(mk, ply.min(i32::MAX) as usize);
                 state.history[(m.piece + 6) as usize][m.to as usize] += depth * depth;
+                // A quiet move held beta: the true score is >= beta, so the raw
+                // eval understated the position. Learn that bias.
+                if corr_on && !in_check && beta.abs() < MATE_BOUND {
+                    state.corr_update(side_idx, corr_pk, depth, beta - raw_static_eval);
+                }
             }
             state.tt.store(key, depth, beta, TT_LOWER_BOUND, Some(move_key(&m)), ply);
             return beta;
@@ -558,6 +676,12 @@ fn alphabeta(
         }
         // Stalemate is a draw: score it like the other draws (root-anchored).
         return if in_check { -(INF - ply) } else { draw_score };
+    }
+    // Resolved node with a quiet best move that raised alpha: `alpha` is an
+    // exact-ish score for it. Learn the raw eval's error. Fail-low nodes (alpha
+    // never raised) give no reliable target, so they are skipped.
+    if corr_on && best_move_so_far.is_some() && best_was_quiet && !in_check && alpha.abs() < MATE_BOUND {
+        state.corr_update(side_idx, corr_pk, depth, alpha - raw_static_eval);
     }
     let flag = if alpha > original_alpha { TT_EXACT } else { TT_UPPER_BOUND };
     state.tt.store(key, depth, alpha, flag, best_move_so_far, ply);
