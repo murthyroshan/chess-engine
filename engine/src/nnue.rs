@@ -32,7 +32,7 @@ pub const INPUT_SIZE: usize = 768;
 /// Hidden width per perspective. Compile-time so accumulators stay fixed-size
 /// arrays (no per-node heap); the loader rejects a net whose header disagrees.
 /// Bump this and retrain to widen the net.
-pub const HIDDEN: usize = 256;
+pub const HIDDEN: usize = 512;
 
 pub const MAGIC: &[u8; 8] = b"YFNNUE2\n";
 
@@ -137,19 +137,133 @@ fn screlu(v: i32, qa: i32) -> i64 {
     c * c
 }
 
-/// Output layers from prebuilt perspective accumulators. Returns a
-/// SIDE-TO-MOVE-relative centipawn score.
-fn forward(stm: &[i32; HIDDEN], nstm: &[i32; HIDDEN], w: &NnueWeights) -> i32 {
+/// Raw i64 dot-product of both SCReLU'd perspectives with the output weights,
+/// before the scale/bias tail. Split out so the scalar and AVX2 paths share the
+/// tail arithmetic and can be checked against each other.
+fn forward_sum_scalar(stm: &[i32; HIDDEN], nstm: &[i32; HIDDEN], w: &NnueWeights) -> i64 {
     let mut out: i64 = 0;
     for i in 0..HIDDEN {
         out += screlu(stm[i], w.qa) * w.l1w[i] as i64;
         out += screlu(nstm[i], w.qa) * w.l1w[HIDDEN + i] as i64;
     }
+    out
+}
+
+#[inline]
+fn forward_sum(stm: &[i32; HIDDEN], nstm: &[i32; HIDDEN], w: &NnueWeights) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2() {
+        // SAFETY: only reached after a runtime AVX2 feature check.
+        return unsafe { forward_sum_avx2(stm, nstm, w) };
+    }
+    forward_sum_scalar(stm, nstm, w)
+}
+
+/// Output layers from prebuilt perspective accumulators. Returns a
+/// SIDE-TO-MOVE-relative centipawn score.
+fn forward(stm: &[i32; HIDDEN], nstm: &[i32; HIDDEN], w: &NnueWeights) -> i32 {
+    let mut out = forward_sum(stm, nstm, w);
     // The square left an extra factor of QA; strip it, then add the bias which
     // is already in QA*QB units, and rescale to centipawns.
     out /= w.qa as i64;
     out += w.l1b as i64;
     ((out * w.scale as i64) / (w.qa as i64 * w.qb as i64)) as i32
+}
+
+// ------------------------------------------------------------------- SIMD ---
+// EXPERIMENTAL / under evaluation. The row update and SCReLU output are the eval
+// hot path; this hand-writes AVX2 for them (8 i32 lanes/instruction), bit-exact
+// with scalar (unit-tested in `avx2_matches_scalar`). `YF_NO_AVX2=1` forces the
+// scalar path so the two can be benchmarked head-to-head. HIDDEN is a multiple
+// of 8, so no scalar remainder tail is needed.
+const _: () = assert!(HIDDEN % 8 == 0, "AVX2 path processes 8 i32 lanes at a time");
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn use_avx2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // 0 = no, 1 = yes, u8::MAX = not yet probed. Cached so the inner-loop branch
+    // stays trivial (the feature probe + env read happen once).
+    static CACHE: AtomicU8 = AtomicU8::new(u8::MAX);
+    let c = CACHE.load(Ordering::Relaxed);
+    if c != u8::MAX {
+        return c == 1;
+    }
+    let has = std::is_x86_feature_detected!("avx2") && std::env::var_os("YF_NO_AVX2").is_none();
+    CACHE.store(has as u8, Ordering::Relaxed);
+    has
+}
+
+/// AVX2 accumulator row update: `acc[i] += row[i]` (ADD) or `-=` (else), 8 i32
+/// lanes at a time. `row` must be exactly HIDDEN long.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn row_op_avx2<const ADD: bool>(acc: &mut [i32; HIDDEN], row: &[i32]) {
+    use std::arch::x86_64::*;
+    let a = acc.as_mut_ptr();
+    let r = row.as_ptr();
+    let mut i = 0;
+    while i < HIDDEN {
+        let av = _mm256_loadu_si256(a.add(i) as *const __m256i);
+        let rv = _mm256_loadu_si256(r.add(i) as *const __m256i);
+        let s = if ADD { _mm256_add_epi32(av, rv) } else { _mm256_sub_epi32(av, rv) };
+        _mm256_storeu_si256(a.add(i) as *mut __m256i, s);
+        i += 8;
+    }
+}
+
+/// AVX2 SCReLU dot-product, bit-exact with `forward_sum_scalar`. Squares (c<=QA
+/// so c^2 fits i32) then widens each c^2 * l1w product to i64 before summing —
+/// the sum overflows i32, so i64 accumulation is mandatory for correctness.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn forward_sum_avx2(stm: &[i32; HIDDEN], nstm: &[i32; HIDDEN], w: &NnueWeights) -> i64 {
+    use std::arch::x86_64::*;
+    let qa = _mm256_set1_epi32(w.qa);
+    let zero = _mm256_setzero_si256();
+    let mut acc_even = _mm256_setzero_si256(); // 4 x i64
+    let mut acc_odd = _mm256_setzero_si256(); // 4 x i64
+
+    // One perspective block. `_mm256_mul_epi32` multiplies the low 32 bits of each
+    // 64-bit lane (i32 positions 0,2,4,6) as signed 32x32->64; shifting both
+    // operands right 32 brings positions 1,3,5,7 down to be multiplied the same.
+    #[inline(always)]
+    unsafe fn accum(
+        act_p: *const i32,
+        w_p: *const i32,
+        i: usize,
+        qa: std::arch::x86_64::__m256i,
+        zero: std::arch::x86_64::__m256i,
+        acc_even: &mut std::arch::x86_64::__m256i,
+        acc_odd: &mut std::arch::x86_64::__m256i,
+    ) {
+        use std::arch::x86_64::*;
+        let v = _mm256_loadu_si256(act_p.add(i) as *const __m256i);
+        let c = _mm256_min_epi32(_mm256_max_epi32(v, zero), qa);
+        let sq = _mm256_mullo_epi32(c, c); // c^2, c<=QA=255 so fits i32
+        let wv = _mm256_loadu_si256(w_p.add(i) as *const __m256i);
+        let pe = _mm256_mul_epi32(sq, wv);
+        let po = _mm256_mul_epi32(_mm256_srli_epi64(sq, 32), _mm256_srli_epi64(wv, 32));
+        *acc_even = _mm256_add_epi64(*acc_even, pe);
+        *acc_odd = _mm256_add_epi64(*acc_odd, po);
+    }
+
+    let stm_p = stm.as_ptr();
+    let nstm_p = nstm.as_ptr();
+    let w_stm = w.l1w.as_ptr();
+    let w_nstm = w.l1w.as_ptr().add(HIDDEN);
+
+    let mut i = 0;
+    while i < HIDDEN {
+        accum(stm_p, w_stm, i, qa, zero, &mut acc_even, &mut acc_odd);
+        accum(nstm_p, w_nstm, i, qa, zero, &mut acc_even, &mut acc_odd);
+        i += 8;
+    }
+
+    let acc = _mm256_add_epi64(acc_even, acc_odd);
+    let mut lanes = [0i64; 4];
+    _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc);
+    lanes[0] + lanes[1] + lanes[2] + lanes[3]
 }
 
 /// White-relative NNUE score (stateless full rebuild — the reference path used
@@ -191,6 +305,17 @@ fn refresh_side(board: &Board, w: &NnueWeights, perspective: i8, out: &mut [i32;
 #[inline(always)]
 fn add_row(acc: &mut [i32; HIDDEN], w: &NnueWeights, idx: usize) {
     let row = &w.l0w[idx * HIDDEN..(idx + 1) * HIDDEN];
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2() {
+        // SAFETY: guarded by a runtime AVX2 check; `row` is exactly HIDDEN long.
+        unsafe { row_op_avx2::<true>(acc, row) };
+        return;
+    }
+    add_row_scalar(acc, row);
+}
+
+#[inline(always)]
+fn add_row_scalar(acc: &mut [i32; HIDDEN], row: &[i32]) {
     for (a, x) in acc.iter_mut().zip(row) {
         *a += x;
     }
@@ -199,6 +324,17 @@ fn add_row(acc: &mut [i32; HIDDEN], w: &NnueWeights, idx: usize) {
 #[inline(always)]
 fn sub_row(acc: &mut [i32; HIDDEN], w: &NnueWeights, idx: usize) {
     let row = &w.l0w[idx * HIDDEN..(idx + 1) * HIDDEN];
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2() {
+        // SAFETY: guarded by a runtime AVX2 check; `row` is exactly HIDDEN long.
+        unsafe { row_op_avx2::<false>(acc, row) };
+        return;
+    }
+    sub_row_scalar(acc, row);
+}
+
+#[inline(always)]
+fn sub_row_scalar(acc: &mut [i32; HIDDEN], row: &[i32]) {
     for (a, x) in acc.iter_mut().zip(row) {
         *a -= x;
     }
@@ -420,6 +556,99 @@ mod tests {
             b.make_move(m);
             stack.push_update(&b, m, &w);
             assert_acc_exact(&b, stack.top(), &w, &format!("ply {ply} ({})", m.uci()));
+        }
+    }
+
+    /// The AVX2 hot paths must be BIT-FOR-BIT identical to scalar across every
+    /// edge case: special moves (promotion / en passant / castling) building the
+    /// accumulators through the incremental path, boundary activations and
+    /// weights, and sparse-to-dense boards. Any divergence fails the assert.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_matches_scalar() {
+        use crate::movegen::legal_moves;
+        if !std::is_x86_feature_detected!("avx2") {
+            eprintln!("AVX2 not available on this CPU — skipping SIMD parity test");
+            return;
+        }
+        let w = test_weights();
+
+        // --- row op: add then sub must round-trip to zero, and match scalar ---
+        let row: Vec<i32> = (0..HIDDEN).map(|i| (i as i32 * 37 % 500) - 250).collect();
+        let (mut a_sca, mut a_avx) = ([0i32; HIDDEN], [0i32; HIDDEN]);
+        add_row_scalar(&mut a_sca, &row);
+        unsafe { row_op_avx2::<true>(&mut a_avx, &row) };
+        assert_eq!(a_sca, a_avx, "add_row: AVX2 != scalar");
+        unsafe { row_op_avx2::<false>(&mut a_avx, &row) };
+        assert_eq!(a_avx, [0i32; HIDDEN], "sub_row AVX2 must invert add_row");
+        // ...and match on an accumulator that is already non-zero (real search state).
+        let mut base: Vec<i32> = (0..HIDDEN).map(|i| (i as i32 * 91 % 4000) - 2000).collect();
+        let mut b_sca: [i32; HIDDEN] = base.clone().try_into().unwrap();
+        let mut b_avx = b_sca;
+        add_row_scalar(&mut b_sca, &row);
+        unsafe { row_op_avx2::<true>(&mut b_avx, &row) };
+        assert_eq!(b_sca, b_avx, "add_row on non-zero acc: AVX2 != scalar");
+        base.clear();
+
+        let cmp_forward = |stm: &[i32; HIDDEN], nstm: &[i32; HIDDEN], w: &NnueWeights, ctx: &str| {
+            let s = forward_sum_scalar(stm, nstm, w);
+            let v = unsafe { forward_sum_avx2(stm, nstm, w) };
+            assert_eq!(s, v, "forward_sum AVX2 != scalar: {ctx}");
+        };
+
+        // --- forward over real accumulators reached through EVERY special move ---
+        // Positions rich in promotions, en passant, and castling rights.
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", // startpos (dense)
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", // castling both sides
+            "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 2",   // en passant available
+            "1n2k3/P7/8/8/8/8/7p/4K1N1 w - - 0 1", // promotions imminent (both colors)
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", // sparse endgame
+            "4k3/8/8/8/8/8/8/4K3 w - - 0 1",       // KvK (minimal, only kings)
+        ] {
+            let mut b = Board::from_fen(fen).unwrap();
+            let mut stack = AccStack::new_root(&b, &w);
+            // root
+            cmp_forward(&stack.top().white, &stack.top().black, &w, &format!("root {fen}"));
+            // and after every legal move (exercises promo/ep/castle deltas)
+            for m in legal_moves(&mut b) {
+                let u = b.make_move(m);
+                stack.push_update(&b, m, &w);
+                let (stm, nstm) = if b.side == 1 {
+                    (&stack.top().white, &stack.top().black)
+                } else {
+                    (&stack.top().black, &stack.top().white)
+                };
+                cmp_forward(stm, nstm, &w, &format!("after {} in {fen}", m.uci()));
+                stack.pop();
+                b.unmake_move(m, u);
+            }
+        }
+
+        // --- boundary values: activations below 0, exactly 0, exactly QA, above
+        // QA (all clamp), and extreme +/- weights -> forces the i64 widening ---
+        let mut ws = test_weights();
+        for (i, x) in ws.l1w.iter_mut().enumerate() {
+            *x = if i % 2 == 0 { i16::MAX as i32 } else { i16::MIN as i32 };
+        }
+        let qa = ws.qa;
+        let patterns: [&dyn Fn(usize) -> i32; 5] = [
+            &|_| 0,           // all zero
+            &|_| qa,          // all exactly QA (max activation)
+            &|_| qa + 1000,   // above QA (must clamp to QA)
+            &|_| -1000,       // below 0 (must clamp to 0)
+            &|i| (i as i32 * 271 % (2 * qa)) - qa / 2, // mixed spanning the clamp edges
+        ];
+        for (pi, pat) in patterns.iter().enumerate() {
+            for (qi, qat) in patterns.iter().enumerate() {
+                let mut stm = [0i32; HIDDEN];
+                let mut nstm = [0i32; HIDDEN];
+                for i in 0..HIDDEN {
+                    stm[i] = pat(i);
+                    nstm[i] = qat(i);
+                }
+                cmp_forward(&stm, &nstm, &ws, &format!("boundary stm#{pi} nstm#{qi}"));
+            }
         }
     }
 
