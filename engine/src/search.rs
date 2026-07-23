@@ -70,6 +70,29 @@ fn use_iir() -> bool {
     on
 }
 
+/// `YF_NO_EASY=1` disables the easy-move early exit (see EASY_MIN_DEPTH).
+///
+/// Added 2026-07-23 to A/B a suspicion the per-move logging raised: both losses
+/// that session were played almost entirely at d11-d12 while both wins reached
+/// d14-d15, and the game-losing blunder was preceded by three near-instant d12
+/// moves (44ms, 622ms, 180ms of a 12s budget). The exit fires when the best
+/// move has been stable for 8 plies — but "our search keeps liking this move"
+/// is not the same as "this position is simple", so in a slowly-deteriorating
+/// position we may be stopping at exactly the depth where more search helps.
+/// Untested either way; the switch exists so SPRT can settle it.
+#[inline(always)]
+fn use_easy() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHE: AtomicU8 = AtomicU8::new(u8::MAX);
+    let c = CACHE.load(Ordering::Relaxed);
+    if c != u8::MAX {
+        return c == 1;
+    }
+    let on = std::env::var_os("YF_NO_EASY").is_none();
+    CACHE.store(on as u8, Ordering::Relaxed);
+    on
+}
+
 /// Zobrist hash of only the pawns — the correction-history bucket key. Pawn
 /// structure is stable and correlates strongly with static-eval bias, so it
 /// generalizes across the many positions sharing one pawn skeleton.
@@ -845,7 +868,7 @@ pub fn iterative_deepening(
 
         // Easy-move early exit (deadline searches only; never on a decisive
         // score, where an extra ply can find a faster mate or the refutation).
-        if tm.deadline.is_some() && prev_score.abs() <= MATE_BOUND {
+        if use_easy() && tm.deadline.is_some() && prev_score.abs() <= MATE_BOUND {
             let cur_key = best_move.map(|m| move_key(&m));
             if cur_key.is_some() && cur_key == last_best_key {
                 stable_plies += 1;
