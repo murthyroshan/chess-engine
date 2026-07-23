@@ -246,9 +246,17 @@ class UciEngine:
             raise RuntimeError(f"engine '{self.name}' never flushed a stale search")
 
     def bestmove(self, moves_uci, depth=None, movetime=None, timeout=120.0,
-                 start_fen=None):
+                 start_fen=None, go_override=None):
         """Send the position (startpos + moves, or `start_fen` + moves) and
         return the engine's bestmove UCI string, or None on timeout/no-move.
+
+        `go_override` supplies the whole `go` argument string, for callers that
+        need a real clock ("wtime 300000 btime 300000 winc 3000 binc 3000")
+        rather than a fixed per-move budget. Required to A/B anything that
+        TRADES TIME BETWEEN MOVES: under `movetime` every move gets the same
+        budget no matter what, so time an engine saves is discarded instead of
+        reallocated, and a time-management change is measured with all of its
+        cost and none of its benefit. Default None keeps the old behaviour.
 
         Race-safe: any bestmove still owed by an earlier timed-out `go` is
         flushed by COUNT first (see _flush_pending), so a late stale bestmove
@@ -268,7 +276,11 @@ class UciEngine:
         if moves_uci:
             pos += " moves " + " ".join(moves_uci)
         self._send(pos)
-        self._send("go " + (f"movetime {movetime}" if movetime else f"depth {depth}"))
+        if go_override:
+            self._send("go " + go_override)
+        else:
+            self._send("go " + (f"movetime {movetime}" if movetime
+                                else f"depth {depth}"))
         self._pending += 1   # this go now owes exactly one bestmove
         end = time.time() + timeout
         while time.time() < end:
@@ -374,7 +386,16 @@ def _sprt(pair_sums, elo0, elo1, alpha=0.05, beta=0.05):
     p1 = 2.0 * _elo_to_score(elo1)
     m = sum(pair_sums) / n
     var = sum((x - m) ** 2 for x in pair_sums) / (n - 1)
-    var = max(var, 1e-9)  # all-identical pairs carry no information
+    # Degenerate variance is NOT a tiny number to divide by. Identical pairs
+    # (e.g. every game hitting the move cap and drawing) carry no information
+    # about Elo at all, and the Gaussian approximation below is undefined.
+    # Clamping to 1e-9 and dividing made the LLR explode by 1e9 and cross a
+    # bound on FOUR games — sign-dependent, so the same bug could print
+    # "H1 accepted, DEPLOY: YES" on a four-game sample. Say "continue" instead:
+    # with genuinely always-drawing engines the run correctly reaches its cap
+    # and reports inconclusive.
+    if var < 1e-6:
+        return 0.0, lower, upper, "continue (no variance yet)"
     llr = n * (p1 - p0) / var * (m - 0.5 * (p0 + p1))
     if llr >= upper:
         verdict = "H1 accepted (gainer)"
