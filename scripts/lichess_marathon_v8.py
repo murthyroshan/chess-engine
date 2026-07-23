@@ -39,6 +39,16 @@ NOREPEAT_EPOCH_MS = int(datetime.datetime(2026, 7, 7, 7, 0,
 
 _LAUNCH_EPOCH_MS = int(time.time() * 1000)
 
+# Revenge matches (user 2026-07-23): alternate one normal challenge with one
+# against somebody who has beaten us and has not been beaten since. Both are
+# rebuilt from lichess history on every refresh, so they are always accurate
+# and there is no local state to drift.
+#   REVENGE  {opponent name: unix seconds of their most recent win over us}
+#   POOL_ALL {lowercase name: (name, blitz rating)} — every online bot, NOT
+#            band-filtered, because revenge ignores the band.
+REVENGE = {}
+POOL_ALL = {}
+
 
 def _ladder_epoch_ms():
     """Tier quotas count games played SINCE THIS LAUNCH (fresh session start).
@@ -77,7 +87,17 @@ HARD_FLOOR = 1500   # user 2026-07-19: floor is 1500
 # Only 2 of 52 games were above 2200, so the six losses we had to diagnose from
 # were a random tail rather than a signal. Raising the cap is both a rating
 # lever and a MEASUREMENT fix: you cannot study losses you never play.
-LOW_HI, MED_HI, PRO_HI = 1800, 2200, 2500
+# 2026-07-23 LATER (user): 2500 -> 2300. The first four games at the raised cap
+# were all vs 2333-2377 and went 2W-2L, but the losses taught us nothing: one
+# was bullet (1+3) where we are structurally weakest, and both were one-sided
+# rather than close. A 2400 opponent does not produce an INFORMATIVE loss, just
+# a beating. 2200-2300 is the band where we are competitive enough that a loss
+# points at something specific.
+# 2026-07-23 (user): "enemy rating should be less than 2300" — PRO_HI is an
+# INCLUSIVE bound everywhere it is used (pool filter `blitz <= PRO_HI`, incoming
+# gate `crating > PRO_HI`), so 2300 itself would still have been played. 2299
+# makes it strictly under 2300.
+LOW_HI, MED_HI, PRO_HI = 1800, 2200, 2299
 # 2026-07-12 (user): band widened to 1700-2200. The old 2000 ceiling was set
 # when we were 0-4-1 against 2000+; since then the soundness bundle (+161) and
 # the contempt fix landed, and today we have mated a 2000, a 1952 and a 1924.
@@ -114,15 +134,34 @@ TIME_CONTROLS = [
 
 def fetch_history():
     """(faced opponents, games last 24h, low/med/high since ladder epoch,
-    last_faced {opponent_id: unix seconds of most recent game})."""
+    last_faced {opponent_id: unix seconds of most recent game}).
+
+    Also refreshes REVENGE (opponents who have beaten us and not been beaten
+    since) from the SAME response — no extra API call.
+
+    2026-07-23: this had been failing SILENTLY. The request carried no
+    Authorization header, and unauthenticated access to this endpoint now
+    returns an error; `requests` does not raise on 4xx, so the error body was
+    parsed as if it were game data and yielded zero games. The except branch
+    never fired, so nothing was ever logged. Symptom in the log: faced=0
+    despite 274 games of history (earlier runs read faced=114..120).
+
+    That silently disabled three safety mechanisms at once — the 100-games-per
+    -24h cap, the 90-minute per-opponent cooldown, and the tier quota counts.
+    Hence both the token and the explicit status check below.
+    """
+    global REVENGE
     played, total24, low, med, high = set(), 0, 0, 0, 0
     faced_at = {}
+    last_loss, last_win = {}, {}
     day_ago_ms = int((time.time() - 86400) * 1000)
     try:
         r = requests.get("https://lichess.org/api/games/user/yourfishbot",
                          params={"max": 250, "since": NOREPEAT_EPOCH_MS,
                                  "moves": "false"},
-                         headers={"Accept": "application/x-ndjson"}, timeout=25)
+                         headers={"Accept": "application/x-ndjson",
+                                  "Authorization": f"Bearer {token}"}, timeout=25)
+        r.raise_for_status()   # never parse an error body as if it were games
         for line in r.iter_lines():
             if not line:
                 continue
@@ -137,6 +176,16 @@ def fetch_history():
                 end_s = (g.get("lastMoveAt") or g.get("createdAt", 0)) / 1000.0
                 k = name.lower()
                 faced_at[k] = max(faced_at.get(k, 0), end_s)
+                # Revenge bookkeeping: an opponent counts as UNAVENGED while
+                # their last win over us is more recent than our last win over
+                # them. Deriving it from history each refresh means no state
+                # file to corrupt and no way to "forget" a loss.
+                winner = g.get("winner")          # 'white'|'black', absent = draw
+                us = "white" if opp_side == "black" else "black"
+                if winner == us:
+                    last_win[name] = max(last_win.get(name, 0), end_s)
+                elif winner:
+                    last_loss[name] = max(last_loss.get(name, 0), end_s)
             created = g.get("createdAt", 0)
             if created >= day_ago_ms:
                 total24 += 1
@@ -148,13 +197,26 @@ def fetch_history():
                     med += 1
                 else:
                     high += 1
+        REVENGE = {n: t for n, t in last_loss.items() if t > last_win.get(n, 0)}
+        if REVENGE:
+            print(f"[marathon] revenge list: {len(REVENGE)} unavenged "
+                  f"opponent(s)", flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"[marathon] history fetch failed: {e!r}", flush=True)
     return played, total24, low, med, high, faced_at
 
 
 def fetch_pool():
+    """Online bots inside the band, plus POOL_ALL = every online bot.
+
+    POOL_ALL exists for revenge picks: our oldest unavenged opponent
+    (DavidsGuterBot, 1319) sits far below FLOOR, so a band-filtered pool could
+    never reach them. Revenge deliberately ignores the band — the point is who
+    beat us, not what they are rated.
+    """
+    global POOL_ALL
     out = []
+    allbots = {}
     try:
         r = requests.get("https://lichess.org/api/bot/online?nb=300", stream=True,
                          timeout=20)
@@ -166,10 +228,14 @@ def fetch_pool():
             blitz = ((d.get("perfs") or {}).get("blitz") or {}).get("rating") or 0
             # Pool reaches down to HARD_FLOOR so the dry-band fallback has
             # somebody to call; band selection still starts at 1700.
-            if name and name.lower() != "yourfishbot" and HARD_FLOOR <= blitz <= PRO_HI:
-                out.append((name, blitz))
+            if name and name.lower() != "yourfishbot":
+                allbots[name.lower()] = (name, blitz)
+                if HARD_FLOOR <= blitz <= PRO_HI:
+                    out.append((name, blitz))
     except Exception as e:  # noqa: BLE001
         print(f"[marathon] pool fetch failed: {e!r}", flush=True)
+    if allbots:
+        POOL_ALL = allbots
     return out
 
 
@@ -388,13 +454,54 @@ while True:
               f"to {band_lo}", flush=True)
     # Prefer bots that actually accept us (learned + maia seed), then rating fit.
     cands = sorted(fresh(band_lo, hi), key=lambda p: (_akey(p), abs(p[1] - mid)))
+
+    # --- Revenge alternation (user 2026-07-23) ----------------------------
+    # Every SECOND challenge goes to somebody who has beaten us and has not
+    # been beaten since, oldest grudge first (DavidsGuterBot, 2026-07-04, is
+    # the first). If nobody on the list is online and off cooldown this
+    # silently falls through to the normal pick, so it can never stall the
+    # session -- and an unaccepted challenge just rotates on as usual.
+    #
+    # 2026-07-23 FIX: revenge originally ignored the rating band on the theory
+    # that "revenge is about who beat us, not their rating". That was wrong --
+    # it challenged styx_reckless (3007), 700 points above the cap the user had
+    # just set, because they beat us on 2026-07-08. The band is a hard limit,
+    # not a preference; an unavenged opponent who has since climbed out of our
+    # range simply stays unavenged. Only the FLOOR is still ignored, so an old
+    # grudge below 1500 (DavidsGuterBot, 1319) is still reachable.
+    revenge_pick = None
+    if challenge_n % 2 == 1 and REVENGE:
+        now_r = time.time()
+        avail = []
+        for name, lost_at in REVENGE.items():
+            ent = POOL_ALL.get(name.lower())
+            if not ent:
+                continue                       # not online right now
+            if ent[1] > PRO_HI:
+                continue                       # above the band: never, not even for revenge
+            if now_r - last_try.get(ent[0], 0) <= OPP_COOLDOWN_S:
+                continue                       # challenged them too recently
+            if now_r - last_faced.get(name.lower(), 0) <= OPP_COOLDOWN_S:
+                continue                       # played them too recently
+            avail.append((lost_at, ent))
+        if avail:
+            avail.sort(key=lambda x: x[0])     # oldest unavenged grudge first
+            revenge_pick = avail[0][1]
+            print(f"[marathon] REVENGE pick: {revenge_pick[0]} "
+                  f"({revenge_pick[1]}) - beat us "
+                  f"{(time.time() - avail[0][0]) / 86400:.1f}d ago", flush=True)
+            cands = [revenge_pick] + [c for c in cands if c[0] != revenge_pick[0]]
     # 2026-07-11 (user): exploration picks - bots we have never faced or
     # challenged try first, so the pool keeps widening instead of cycling the
     # same proven accepters every cooldown lap.
     # 2026-07-12 (user): "even try new bots, not the same ones every day" -
     # flipped from 1-in-3 to 2-of-3 exploration; every 3rd challenge still
     # goes to a proven accepter so game flow never dries up on decliners.
-    if challenge_n % 3 != 2 and cands:
+    # `revenge_pick is None` guard: exploration promotes never-faced bots to the
+    # front, and a revenge target is BY DEFINITION already faced, so without
+    # this the revenge pick would be displaced on every exploration turn and
+    # the alternation would never actually fire.
+    if revenge_pick is None and challenge_n % 3 != 2 and cands:
         never = [p for p in cands
                  if p[0].lower() not in accept_score
                  and p[0].lower() not in last_faced]
