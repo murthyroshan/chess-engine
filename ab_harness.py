@@ -256,6 +256,13 @@ class UciEngine:
         normal case where every prior go was cleanly answered.
         """
         self._flush_pending()
+        # A search that emits no info line (an OPENING BOOK move answers
+        # instantly) must not inherit the previous search's stats: last_info is
+        # documented as "the final info line of the LAST search", and callers
+        # that log depth/nodes per move would otherwise record a book move as a
+        # deep search. Clearing here — the moment a new search begins — is what
+        # makes that docstring true.
+        self.last_info = ""
         pos = ("position startpos" if start_fen is None
                else f"position fen {start_fen}")
         if moves_uci:

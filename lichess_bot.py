@@ -380,6 +380,42 @@ class UciEngineClient:
         except (ValueError, IndexError):
             return None
 
+    def last_search_stats(self) -> str:
+        """' [d13 n1.83M 1180ms sc+34]' from the last search, '' if not captured.
+
+        Logged per move so loss analysis can join centipawn loss to the depth we
+        actually REACHED. Without it a sweep can only conclude "we played worse",
+        never "we searched 3 plies shallower" — the 53-game sweep (2026-07-23)
+        died on exactly that gap: losses showed a sustained 3.7x cp loss over
+        wins with an identical blunder rate, and there was no way to test whether
+        depth explained it. The engine has always emitted depth/nodes/time on its
+        final info line; we simply threw it away.
+        """
+        toks = getattr(self._eng, "last_info", "").split()
+
+        def after(key):
+            try:
+                return toks[toks.index(key) + 1]
+            except (ValueError, IndexError):
+                return None
+
+        depth, nodes, ms = after("depth"), after("nodes"), after("time")
+        if depth is None:
+            return ""
+        parts = [f"d{depth}"]
+        if nodes and nodes.isdigit():
+            n = int(nodes)
+            parts.append(f"n{n / 1e6:.2f}M" if n >= 1_000_000
+                         else f"n{n / 1e3:.0f}k" if n >= 1_000
+                         else f"n{n}")
+        if ms and ms.isdigit():
+            parts.append(f"{ms}ms")
+        data = self.last_eval_data()
+        if data:
+            kind, val, _ = data
+            parts.append(f"m{val:+d}" if kind == "mate" else f"sc{val:+d}")
+        return " [" + " ".join(parts) + "]"
+
     def last_eval(self) -> Optional[str]:
         """Human-readable score/depth from the last search, or None."""
         data = self.last_eval_data()
@@ -611,9 +647,20 @@ class LichessBot:
                                 move_cap_ms = tc_movetime_cap(clk.get("initial"),
                                                               clk.get("increment"),
                                                               self.cfg)
+                                # Opponent + TC go in the log so a loss sweep is
+                                # answerable from this file alone. Re-fetching
+                                # PGNs from the API to recover them is what hit
+                                # a 429 on 2026-07-23.
+                                me_white = my_side(white_id, self.bot_id) == "w"
+                                opp = (event.get("black") if me_white
+                                       else event.get("white")) or {}
+                                tc = (f"{clk.get('initial', 0) // 1000}+"
+                                      f"{clk.get('increment', 0) // 1000}")
                                 self._log(f"game {game_id}: we are "
-                                          f"{'White' if my_side(white_id, self.bot_id)=='w' else 'Black'}"
-                                          f" ({event.get('speed','?')}, think cap {move_cap_ms}ms)")
+                                          f"{'White' if me_white else 'Black'}"
+                                          f" ({event.get('speed','?')}, think cap {move_cap_ms}ms)"
+                                          f" vs {opp.get('name','?')} "
+                                          f"({opp.get('rating','?')}) tc={tc}")
                                 if not greeted:
                                     greeted = True
                                     self.send_chat(game_id,
@@ -639,7 +686,17 @@ class LichessBot:
                                 continue
                             status = gs.get("status", "started")
                             if status not in ("started", "created"):
-                                self._log(f"game {game_id} ended: {status}")
+                                # Record WHO WON, not just how it ended. The
+                                # payload has always carried `winner`; dropping
+                                # it meant W-L was unanswerable locally and every
+                                # loss analysis started by scraping the API.
+                                winner = gs.get("winner")   # absent on a draw
+                                ours = my_side(white_id, self.bot_id)
+                                outcome = ("DRAW" if not winner
+                                           else "WIN" if winner[0] == ours
+                                           else "LOSS")
+                                self._log(f"game {game_id} ended: {status} "
+                                          f"result={outcome}")
                                 self.send_chat(game_id, "Good game, thanks! 🐟")
                                 game_over = True
                                 break
@@ -710,7 +767,16 @@ class LichessBot:
                                 rescue_mt = min(mt, 2000) if external_tried else mt
                                 uci = pick_move_uci(board, rescue_mt, self.cfg, state=state)
                             if uci:
-                                self._log(f"game {game_id}: play {uci} ({mt}ms)")
+                                # mv/depth/nodes let a sweep join cp loss to the
+                                # search that produced the move. Only meaningful
+                                # for external-engine moves — a rescue move would
+                                # pair with a STALE info line from an earlier
+                                # search, same trap the kibitz below avoids.
+                                stats = (client.last_search_stats()
+                                         if from_external and client is not None
+                                         else "")
+                                self._log(f"game {game_id}: play {uci} ({mt}ms) "
+                                          f"mv{move_no}{stats}")
                                 self.send_move(game_id, uci)
                                 # Spectator kibitz AFTER the move is posted — chat
                                 # must never delay the clock. Only when the move came
