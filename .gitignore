@@ -102,10 +102,14 @@ engine/target_*/
 weights*.bin
 accept_scores.json
 
+# Local operator runbook (machine-specific paths, live token handling notes)
+RUNBOOK.md
+
 # ── Local experiment artifacts ────────────────
 # Training datasets, raw trainer output, engine backups and bot runtime state.
 # All regenerable or machine-local; the shipped net itself IS committed.
 data_ydist/
+yf-ydist-dataset*.zip
 *_quantised.bin
 *.bak256
 *.bak_pre*
