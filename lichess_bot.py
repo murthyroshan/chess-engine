@@ -42,7 +42,15 @@ class BotConfig:
     # incremented games are safe at a lower base; a zero-increment game only
     # counts down, so it needs a bigger base to never flag at 2 concurrent.
     min_initial_secs: int = 60          # zero-increment floor: 1+0 and up
-    min_initial_inc_secs: int = 30      # with inc >= 1: accept faster bases too
+    # 2026-07-23: 30 -> 120. A big increment let a TINY base slip past the
+    # est-duration gate: 1+3 computes 60 + 40*3 = exactly 180, so it was
+    # accepted by one second and played like bullet -- think cap ~4s, and
+    # MbcPaWJQ vs ProsperoBot (2377) slid monotonically from +138 to -1099
+    # with no blunder at all, one of only two losses that session.
+    # Raising the BASE floor (rather than making the est check `<=`) is the
+    # surgical fix: `<=` would also have declined 3+0, which is 180 + 0 = 180
+    # exactly and is perfectly ordinary blitz we play fine.
+    min_initial_inc_secs: int = 120     # with inc >= 1: base must still be 2min+
     min_estimated_secs: int = 180       # NO BULLET: Lichess classes a game as
                                         # bullet when estimated duration
                                         # (initial + 40*inc) is < 180s
