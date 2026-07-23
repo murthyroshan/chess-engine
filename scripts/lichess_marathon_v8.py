@@ -48,6 +48,8 @@ _LAUNCH_EPOCH_MS = int(time.time() * 1000)
 #            band-filtered, because revenge ignores the band.
 REVENGE = {}
 POOL_ALL = {}
+#   POOL_PERFS {lowercase name: {"bullet"/"blitz"/"rapid"/"classical": rating}}
+POOL_PERFS = {}
 
 
 def _ladder_epoch_ms():
@@ -211,12 +213,16 @@ def fetch_pool():
 
     POOL_ALL exists for revenge picks: our oldest unavenged opponent
     (DavidsGuterBot, 1319) sits far below FLOOR, so a band-filtered pool could
-    never reach them. Revenge deliberately ignores the band — the point is who
-    beat us, not what they are rated.
+    never reach them. Revenge ignores the FLOOR for that reason, but not the
+    ceiling.
+
+    POOL_PERFS holds each bot's per-speed ratings so the ceiling can be checked
+    against the speed we are actually about to play, not just blitz.
     """
-    global POOL_ALL
+    global POOL_ALL, POOL_PERFS
     out = []
     allbots = {}
+    allperfs = {}
     try:
         r = requests.get("https://lichess.org/api/bot/online?nb=300", stream=True,
                          timeout=20)
@@ -225,17 +231,27 @@ def fetch_pool():
                 continue
             d = json.loads(line)
             name = d.get("username") or (d.get("id") or "")
-            blitz = ((d.get("perfs") or {}).get("blitz") or {}).get("rating") or 0
+            perfs = d.get("perfs") or {}
+            blitz = (perfs.get("blitz") or {}).get("rating") or 0
             # Pool reaches down to HARD_FLOOR so the dry-band fallback has
             # somebody to call; band selection still starts at 1700.
             if name and name.lower() != "yourfishbot":
                 allbots[name.lower()] = (name, blitz)
+                # Per-speed ratings, because the band is checked against BLITZ
+                # while the TC rotation may then pick rapid or classical. On
+                # 2026-07-23 that put us against cutecassia -- blitz 2284, under
+                # the 2299 cap, so admitted -- at 15+10 rapid, where they are
+                # 2485. The cap was enforced on a rating we did not play at.
+                allperfs[name.lower()] = {
+                    k: (perfs.get(k) or {}).get("rating") or 0
+                    for k in ("bullet", "blitz", "rapid", "classical")}
                 if HARD_FLOOR <= blitz <= PRO_HI:
                     out.append((name, blitz))
     except Exception as e:  # noqa: BLE001
         print(f"[marathon] pool fetch failed: {e!r}", flush=True)
     if allbots:
         POOL_ALL = allbots
+        POOL_PERFS = allperfs
     return out
 
 
@@ -538,6 +554,20 @@ while True:
     # (accept_score <= -2) gets a casual offer instead, since casual is what
     # the accept-shy ones actually take (the 2026-07-10 supply fix).
     rated = tc_label != "blitz" or accept_score.get(name.lower(), 0) > -2
+    # The band was checked against BLITZ, but the TC rotation may have just
+    # picked rapid or classical, where this opponent can be far stronger.
+    # 2026-07-23: cutecassia passed at blitz 2284 (under the 2299 cap) and we
+    # then challenged them at 15+10 rapid, where they are 2485. Re-check the
+    # ceiling against the speed we are ACTUALLY about to play, and skip rather
+    # than play someone the user has excluded. Unknown rating (0) is allowed
+    # through: absent data is not evidence of being over the cap.
+    _tc_rating = (POOL_PERFS.get(name.lower(), {}) or {}).get(tc_label, 0)
+    if _tc_rating > PRO_HI:
+        print(f"[marathon] skip {name}: {tc_label} rating {_tc_rating} > "
+              f"cap {PRO_HI} (blitz {rating} was under it)", flush=True)
+        last_try[name] = time.time()
+        time.sleep(2)
+        continue
     challenge_n += 1
     print(f"[marathon] challenge {name} ({rating}) @ {tc_lim // 60}+{tc_inc} "
           f"[{tc_label}] {'RATED' if rated else 'casual'}", flush=True)
