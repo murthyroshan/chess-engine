@@ -71,7 +71,13 @@ HARD_FLOOR = 1500   # user 2026-07-19: floor is 1500
 # including MATES vs frostwolf-r (2062) and Boosted_Maia_1900 (2092) in blitz.
 # The 2100 cap now under-matches us, so raise both the outgoing band and the
 # incoming cap to 2200.
-LOW_HI, MED_HI, PRO_HI = 1800, 2200, 2200
+# 2026-07-23 (user): ceiling 2200 -> 2500. A 52-game sweep scored 83.9% vs
+# 1800-1999 and 84.4% vs 2000-2199 — FLAT across 400 rating points, i.e. the
+# whole band is below our level and tells us nothing about where we are weak.
+# Only 2 of 52 games were above 2200, so the six losses we had to diagnose from
+# were a random tail rather than a signal. Raising the cap is both a rating
+# lever and a MEASUREMENT fix: you cannot study losses you never play.
+LOW_HI, MED_HI, PRO_HI = 1800, 2200, 2500
 # 2026-07-12 (user): band widened to 1700-2200. The old 2000 ceiling was set
 # when we were 0-4-1 against 2000+; since then the soundness bundle (+161) and
 # the contempt fix landed, and today we have mated a 2000, a 1952 and a 1924.
@@ -81,7 +87,15 @@ LOW_HI, MED_HI, PRO_HI = 1800, 2200, 2200
 # 2026-07-12 (user): warm-up dropped - we're 8-0 and mating 1900s, the
 # confidence games have served their purpose. Straight to 1700-2200; the
 # 1500-1700 band survives only as the automatic dry-band fallback.
-LOW_NEED, MED_NEED, HIGH_NEED = 0, 60, 0
+# 2026-07-23 (user): HIGH gets a real quota. It was 0, which made the
+# `high_n < HIGH_NEED` branch dead code — the tier could never be chosen, so
+# raising PRO_HI would only have widened the pool and the INCOMING cap while
+# outgoing challenges stayed capped at MED_HI. That is why just 2 of 52 games
+# were above 2200, and both were incoming. HIGH is tried first now but is
+# self-limiting: the branch also requires a fresh 2200+ bot to be online, and
+# falls through to MEDIUM the moment none is, so a thin top band cannot stall
+# the session.
+LOW_NEED, MED_NEED, HIGH_NEED = 0, 40, 40
 
 # Outgoing-challenge time-control rotation: the bot now SENDS rapid and
 # classical too, not just blitz. Weighted toward blitz (most games per hour);
