@@ -108,6 +108,36 @@ fn pawn_key(board: &Board) -> u64 {
     k
 }
 
+/// `YF_SOFT_STOP=<percent>` (opt-in, default off): once a completed iteration
+/// has used this share of the move's time budget, do not start another.
+///
+/// An iteration cut off by the deadline is discarded whole -- `best_move` is
+/// only updated when a depth finishes -- so time spent in it buys nothing for
+/// this move. With the easy-move exit off (YF_NO_EASY) every search ran to its
+/// deadline: 2026-12-01, 5+3 vs simpleEval, the last completed depth finished
+/// at 41-93% of the budget and the clock fell about 9s a move. Each new depth
+/// costs roughly as much as all the earlier ones together, so past about half
+/// the budget the next one rarely finishes.
+///
+/// Opt-in and a percentage rather than a constant so one binary can SPRT both
+/// "off vs on" and different thresholds. Unset, zero or >= 100 means off, and
+/// fixed-depth searches (no deadline) are never affected.
+fn soft_stop_pct() -> Option<u32> {
+    use std::sync::OnceLock;
+    static PCT: OnceLock<Option<u32>> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("YF_SOFT_STOP")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|p| (1..100).contains(p))
+    })
+}
+
+/// True when `elapsed` is at least `pct` percent of `budget`.
+fn soft_stop_due(elapsed: std::time::Duration, budget: std::time::Duration, pct: u32) -> bool {
+    elapsed.as_micros() * 100 >= budget.as_micros() * pct as u128
+}
+
 // ------------------------------------------------------------ time control ---
 
 #[derive(Clone)]
@@ -880,6 +910,15 @@ pub fn iterative_deepening(
                 break;
             }
         }
+
+        // Soft stop (opt-in, see soft_stop_pct): this depth is complete and
+        // the next one would probably be thrown away by the deadline.
+        if let (Some(pct), Some(deadline)) = (soft_stop_pct(), tm.deadline) {
+            let budget = deadline.saturating_duration_since(t0);
+            if best_move.is_some() && soft_stop_due(t0.elapsed(), budget, pct) {
+                break;
+            }
+        }
     }
 
     state.reps.truncate(reps_base);
@@ -1022,6 +1061,18 @@ mod tests {
         let m = search(&mut b, 64, &tm, &mut st).expect("the forced move");
         assert_eq!(m.uci(), "h1g1");
         assert!(t0.elapsed().as_millis() < 200, "single legal move should be instant");
+    }
+
+    #[test]
+    fn soft_stop_due_is_a_share_of_the_budget() {
+        use std::time::Duration;
+        let budget = Duration::from_millis(1000);
+        assert!(!soft_stop_due(Duration::from_millis(499), budget, 50));
+        assert!(soft_stop_due(Duration::from_millis(500), budget, 50));
+        assert!(soft_stop_due(Duration::from_millis(900), budget, 50));
+        assert!(!soft_stop_due(Duration::from_millis(900), budget, 95));
+        // A deadline already in the past leaves a zero budget: always due.
+        assert!(soft_stop_due(Duration::from_millis(1), Duration::ZERO, 50));
     }
 
     #[test]
