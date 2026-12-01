@@ -84,5 +84,5 @@ fn startpos_counts_and_known_indices() {
     assert!(wf.contains(&(11 * 64 + 60)), "black king e8 -> enemy channel from white persp");
 
     // Sanity that HIDDEN is the compiled width the loader will demand.
-    assert_eq!(HIDDEN, 256);
+    assert_eq!(HIDDEN, 512);
 }

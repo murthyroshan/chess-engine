@@ -1,0 +1,126 @@
+# On-demand SPRT on the Actions runner: ONE build, feature toggled per arm.
+#
+# ab-test.yml compares two builds at a fixed movetime. That cannot test a
+# runtime kill switch (YF_NO_EASY, YF_NO_IIR, YF_NO_CORR are environment
+# variables, not CLI args), and a fixed movetime is invalid for anything that
+# trades time between moves: an engine that returns early gains nothing, so the
+# easy-move exit would be measured with all of its cost and none of its
+# benefit. This workflow runs sprt_ab.py instead: sequential stopping, a real
+# clock (--tc), and per-arm environment.
+#
+# Arm A gets `a_env`; arm B is the unmodified build. A positive result means
+# "A (switch set) is stronger". Like ab-test, this only measures: deployment
+# stays a local, human-approved step.
+name: sprt-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch/sha to build (both arms)"
+        default: "master"
+      a_env:
+        description: "NAME=VALUE for arm A only, space-separated for several (empty value still counts as set)"
+        default: "YF_NO_EASY="
+      name_a:
+        description: "Name for arm A"
+        default: "no-easy"
+      name_b:
+        description: "Name for arm B (unmodified)"
+        default: "easy"
+      engine_args:
+        description: "Engine CLI args for BOTH arms"
+        default: "--nnue yf_sf5M_s284.nnue"
+      tc:
+        description: "Real clock, base+inc seconds"
+        default: "40+0.4"
+      elo0:
+        description: "H0 Elo"
+        default: "0"
+      elo1:
+        description: "H1 Elo"
+        default: "10"
+      concurrency:
+        description: "Concurrent pairs (runner has 4 cores)"
+        default: "4"
+      hash:
+        description: "Hash MB per engine"
+        default: "64"
+      max_minutes:
+        description: "Stop after this many minutes of play"
+        default: "300"
+
+jobs:
+  sprt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+
+      - name: Build + full test suite
+        run: |
+          cargo test --release --manifest-path engine/Cargo.toml
+          cargo build --release --manifest-path engine/Cargo.toml
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install notifier dependency
+        run: pip install requests
+
+      # --allow-live: the interlock looks for a local marathon process through
+      # PowerShell, which does not exist here, so the check reports "unknown".
+      # No bot runs on the runner; the interlock only matters on the laptop.
+      - name: Run SPRT
+        run: |
+          ENGINE="engine/target/release/yourfish uci ${{ inputs.engine_args }}"
+          A_ENV=""
+          for kv in ${{ inputs.a_env }}; do A_ENV="$A_ENV --a-env $kv"; done
+          python sprt_ab.py \
+            --a "$ENGINE" --b "$ENGINE" \
+            $A_ENV \
+            --name-a "${{ inputs.name_a }}" --name-b "${{ inputs.name_b }}" \
+            --tc "${{ inputs.tc }}" \
+            --elo0 "${{ inputs.elo0 }}" --elo1 "${{ inputs.elo1 }}" \
+            --concurrency "${{ inputs.concurrency }}" --hash "${{ inputs.hash }}" \
+            --max-minutes "${{ inputs.max_minutes }}" \
+            --allow-live --json sprt_result.json | tee sprt_output.txt
+
+      - name: Report
+        if: always()
+        run: |
+          {
+            echo '### SPRT: ${{ inputs.name_a }} vs ${{ inputs.name_b }} @ ${{ inputs.tc }}'
+            echo '```'
+            tail -n 25 sprt_output.txt || echo "no output"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          python scripts/tg_notify.py \
+            --title "SPRT ${{ inputs.name_a }} vs ${{ inputs.name_b }} @ ${{ inputs.tc }}" \
+            "$(tail -n 12 sprt_output.txt || echo 'no output')" || true
+
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sprt-result
+          path: |
+            sprt_result.json
+            sprt_output.txt
+          if-no-files-found: warn
